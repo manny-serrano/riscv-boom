@@ -677,6 +677,70 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     ren_stalls(w) := rename_stage.io.ren_stalls(w) || f_stall || p_stall
   }
 
+  // FIFOrder: classify from the busy bits above. Both enables off leaves fClass
+  // at the decode default and does not build the producer tables.
+  if (fifoOrder.enableInt || fifoOrder.enableFp) {
+    val fiforder_flush = rob.io.flush.valid || RegNext(rob.io.flush.valid, false.B)
+    val fpTable = if (fifoOrder.enableFp && usingFPU) {
+      Module(new FIFOrderProducerTable(numFpPhysRegs, numFpWakeupPorts))
+    } else null
+    val intTable = if (fifoOrder.enableInt) {
+      Module(new FIFOrderProducerTable(numIntPhysRegs, numIntRenameWakeupPorts))
+    } else null
+
+    if (fpTable != null) {
+      fpTable.io.brupdate := brupdate
+      fpTable.io.flush := fiforder_flush
+      for (i <- 0 until numFpWakeupPorts) {
+        fpTable.io.wb_valids(i) := fp_pipeline.io.wakeups(i).valid
+        fpTable.io.wb_pdsts(i) := fp_pipeline.io.wakeups(i).bits.uop.pdst
+      }
+    }
+    if (intTable != null) {
+      intTable.io.brupdate := brupdate
+      intTable.io.flush := fiforder_flush
+      for (i <- 0 until numIntRenameWakeupPorts) {
+        intTable.io.wb_valids(i) := int_ren_wakeups(i).valid
+        intTable.io.wb_pdsts(i) := int_ren_wakeups(i).bits.uop.pdst
+      }
+    }
+
+    val fiforder_in_fifo = Wire(Vec(coreWidth, Bool()))
+    for (w <- 0 until coreWidth) {
+      val (fclass, inFifo) = FIFOrderClassify(
+        dis_uops(w), w, dis_valids, dis_uops,
+        (0 until w).map(fiforder_in_fifo(_)),
+        if (fpTable != null) Some(fpTable.io.valids) else None,
+        if (fpTable != null) Some(fpTable.io.is_load) else None,
+        if (fpTable != null) Some(fpTable.io.in_fifo) else None,
+        if (intTable != null) Some(intTable.io.valids) else None,
+        if (intTable != null) Some(intTable.io.is_load) else None,
+        if (intTable != null) Some(intTable.io.in_fifo) else None,
+        fpregSz, ipregSz, fifoOrder.enableFp, fifoOrder.enableInt)
+      dis_uops(w).fClass := fclass
+      fiforder_in_fifo(w) := inFifo
+    }
+
+    for (w <- 0 until coreWidth) {
+      val u = dis_uops(w)
+      // ctrl.is_load is filled at register read. uopLD is the dispatch-time load.
+      if (fpTable != null) {
+        fpTable.io.writes(w).valid := dis_fire(w) && u.ldst_val && u.dst_rtype === RT_FLT
+        fpTable.io.writes(w).bits.pdst := u.pdst(fpTable.pregSz - 1, 0)
+        fpTable.io.writes(w).bits.is_load := u.uopc === uopLD
+        fpTable.io.writes(w).bits.in_fifo := fiforder_in_fifo(w)
+        fpTable.io.writes(w).bits.br_mask := u.br_mask
+      }
+      if (intTable != null) {
+        intTable.io.writes(w).valid := dis_fire(w) && u.ldst_val && u.dst_rtype === RT_FIX
+        intTable.io.writes(w).bits.pdst := u.pdst(intTable.pregSz - 1, 0)
+        intTable.io.writes(w).bits.is_load := u.uopc === uopLD
+        intTable.io.writes(w).bits.in_fifo := fiforder_in_fifo(w)
+        intTable.io.writes(w).bits.br_mask := u.br_mask
+      }
+    }
+  }
+
   //-------------------------------------------------------------
   //-------------------------------------------------------------
   // **** Dispatch Stage ****
