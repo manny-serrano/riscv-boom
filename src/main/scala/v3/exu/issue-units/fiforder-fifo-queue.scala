@@ -29,6 +29,7 @@ class FIFOrderFifoIO(
   // Registered dispatch readiness for up to dispatchWidth simultaneous enqueues
   val dis_ready      = Output(Vec(dispatchWidth, Bool()))
   val empty          = Output(Bool())
+  val occupancy      = Output(UInt(math.max(log2Ceil(depth + 1), 1).W))
 }
 
 /**
@@ -53,6 +54,7 @@ class FIFOrderFifoQueue(
     io.head_uop   := NullMicroOp()
     io.dis_ready.foreach(_ := false.B)
     io.empty      := true.B
+    io.occupancy  := 0.U
   } else {
     val valids = RegInit(VecInit(Seq.fill(depth)(false.B)))
     val uops   = RegInit(VecInit(Seq.fill(depth)(NullMicroOp())))
@@ -210,5 +212,6 @@ class FIFOrderFifoQueue(
     }
 
     io.empty := !valids.reduce(_ || _)
+    io.occupancy := PopCount(valids)
   }
 }

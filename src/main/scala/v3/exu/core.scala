@@ -680,6 +680,11 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   // FIFOrder: classify from the busy bits above. Both enables off leaves fClass
   // at the decode default and does not build the producer tables.
   if (fifoOrder.enableInt || fifoOrder.enableFp) {
+    if (fifoOrder.enableFp) {
+      val fiforder_dis_valids = Wire(UInt(coreWidth.W))
+      fiforder_dis_valids := dis_valids.asUInt
+      BoringUtils.addSource(fiforder_dis_valids, "fiforderFpDisValids", disableDedup = true)
+    }
     val fiforder_flush = rob.io.flush.valid || RegNext(rob.io.flush.valid, false.B)
     val fpTable = if (fifoOrder.enableFp && usingFPU) {
       Module(new FIFOrderProducerTable(numFpPhysRegs, numFpWakeupPorts))

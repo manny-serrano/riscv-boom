@@ -2,6 +2,7 @@ package boom.v3.exu
 
 import chisel3._
 import chisel3.util._
+import chisel3.util.experimental.BoringUtils
 
 import org.chipsalliance.cde.config.Parameters
 
@@ -128,4 +129,69 @@ class IssueUnitFpFIFOrder(
   }
 
   io.event_empty := rdFifo.io.empty && ardFifo.io.empty && ldTailFifo.io.empty && oooWindow.io.event_empty
+
+  // Dispatch-fire is the only valid the issue port sees. The core bores the
+  // pre-stall dispatch valids so a full FIFO can be counted while the uop waits.
+  require(dispatchWidth == coreWidth)
+  val disValidsU = Wire(UInt(dispatchWidth.W))
+  BoringUtils.addSink(disValidsU, "fiforderFpDisValids", disableDedup = true)
+  val disValids = VecInit(disValidsU.asBools)
+
+  val cntOoo  = RegInit(0.U(32.W))
+  val cntRd   = RegInit(0.U(32.W))
+  val cntAr   = RegInit(0.U(32.W))
+  val cntLd   = RegInit(0.U(32.W))
+  val stallRd = RegInit(0.U(32.W))
+  val stallAr = RegInit(0.U(32.W))
+  val stallLd = RegInit(0.U(32.W))
+  val maxRd   = RegInit(0.U(rdFifo.io.occupancy.getWidth.W))
+  val maxAr   = RegInit(0.U(ardFifo.io.occupancy.getWidth.W))
+  val maxLd   = RegInit(0.U(ldTailFifo.io.occupancy.getWidth.W))
+
+  for (w <- 0 until dispatchWidth) {
+    val u = io.dis_uops(w)
+    val fpUop = (u.bits.iq_type & IQT_FP) =/= 0.U && u.bits.uopc =/= uopSTA
+    val isRd  = fpUop && u.bits.fClass === FIFOClass.R_AT_D
+    val isAr  = fpUop && u.bits.fClass === FIFOClass.AR_AT_D
+    val isLd  = fpUop && u.bits.fClass === FIFOClass.LD_TAIL
+    when (u.valid && isRd) { cntRd := cntRd + 1.U }
+    when (u.valid && isAr) { cntAr := cntAr + 1.U }
+    when (u.valid && isLd) { cntLd := cntLd + 1.U }
+    when (u.valid && !isRd && !isAr && !isLd) { cntOoo := cntOoo + 1.U }
+    when (disValids(w) && !u.valid && isRd && !rdFifo.io.dis_ready(w)) { stallRd := stallRd + 1.U }
+    when (disValids(w) && !u.valid && isAr && !ardFifo.io.dis_ready(w)) { stallAr := stallAr + 1.U }
+    when (disValids(w) && !u.valid && isLd && !ldTailFifo.io.dis_ready(w)) { stallLd := stallLd + 1.U }
+  }
+
+  when (rdFifo.io.occupancy > maxRd) { maxRd := rdFifo.io.occupancy }
+  when (ardFifo.io.occupancy > maxAr) { maxAr := ardFifo.io.occupancy }
+  when (ldTailFifo.io.occupancy > maxLd) { maxLd := ldTailFifo.io.occupancy }
+
+  val seen = RegInit(VecInit(false.B, false.B, false.B))
+  when (rdFifo.io.occupancy =/= 0.U && !seen(0)) {
+    seen(0) := true.B
+    printf("FIFOrder FP R@D FIFO nonempty\n")
+  }
+  when (ardFifo.io.occupancy =/= 0.U && !seen(1)) {
+    seen(1) := true.B
+    printf("FIFOrder FP AR@D FIFO nonempty\n")
+  }
+  when (ldTailFifo.io.occupancy =/= 0.U && !seen(2)) {
+    seen(2) := true.B
+    printf("FIFOrder FP LDTail FIFO nonempty\n")
+  }
+
+  val cycle = RegInit(0.U(13.W))
+  cycle := cycle + 1.U
+  val dispatched = cntOoo + cntRd + cntAr + cntLd
+  val lastPrint = RegInit(0.U(32.W))
+  val busy = io.dis_uops.map(_.valid).reduce(_ || _) || !io.event_empty
+  val idle = RegInit(0.U(8.W))
+  when (busy) { idle := 0.U } .otherwise { idle := Mux(idle === 255.U, idle, idle + 1.U) }
+
+  val doPrint = (cycle === 4095.U && dispatched =/= 0.U) || (idle === 64.U && dispatched =/= lastPrint)
+  when (doPrint) {
+    lastPrint := dispatched
+    printf(p"FIFOrder FP counts OOO=$cntOoo RD=$cntRd AR=$cntAr LD=$cntLd stalls RD=$stallRd AR=$stallAr LD=$stallLd max RD=$maxRd AR=$maxAr LD=$maxLd\n")
+  }
 }
