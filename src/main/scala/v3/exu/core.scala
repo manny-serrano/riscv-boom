@@ -685,7 +685,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       fiforder_dis_valids := dis_valids.asUInt
       BoringUtils.addSource(fiforder_dis_valids, "fiforderFpDisValids", disableDedup = true)
       val fiforder_fp_busy = Wire(UInt(numFpPhysRegs.W))
-      fiforder_fp_busy := fp_rename_stage.busytable.io.debug.busytable
+      // RenameStage already exports the busy-table register. The table itself is a
+      // grandchild, so its IO is not visible from the core.
+      fiforder_fp_busy := fp_rename_stage.io.debug.busytable
       BoringUtils.addSource(fiforder_fp_busy, "fiforderFpBusy", disableDedup = true)
     }
     val fiforder_flush = rob.io.flush.valid || RegNext(rob.io.flush.valid, false.B)
