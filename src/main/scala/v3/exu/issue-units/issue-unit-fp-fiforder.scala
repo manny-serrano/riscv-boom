@@ -50,6 +50,7 @@ class IssueUnitFpFIFOrder(
   oooWindow.io.ld_miss          := io.ld_miss
   oooWindow.io.brupdate         := io.brupdate
   oooWindow.io.flush_pipeline   := io.flush_pipeline
+  oooWindow.io.tsc_reg          := io.tsc_reg
   oooWindow.io.fu_types         := io.fu_types
 
   // 1. Dispatch Steering & Backpressure
