@@ -59,7 +59,7 @@ class FpPipeline(implicit p: Parameters) extends BoomModule with tile.HasFPUPara
   // construct all of the modules
 
   val exe_units      = new boom.v3.exu.ExecutionUnits(fpu=true)
-  val issue_unit     = if (fifoOrder.enableFp) {
+  val issue_unit: HasIssueUnitIO = if (fifoOrder.enableFp) {
     Module(new IssueUnitFpFIFOrder(
       issueParams.find(_.iqType == IQT_FP.litValue).get,
       numWakeupPorts))

@@ -22,15 +22,17 @@ class IssueUnitFpFIFOrder(
   (implicit p: Parameters)
   extends BoomModule
   with IssueUnitConstants
+  with HasIssueUnitIO
 {
   val issueWidth    = params.issueWidth
   val dispatchWidth = params.dispatchWidth
 
   val io = IO(new IssueUnitIO(issueWidth, numWakeupPorts, dispatchWidth))
 
-  val rdFifo     = Module(new FIFOrderFifoQueue(fpRdDepth,     numWakeupPorts, dispatchWidth))
-  val ardFifo    = Module(new FIFOrderFifoQueue(fpArdDepth,    numWakeupPorts, dispatchWidth))
-  val ldTailFifo = Module(new FIFOrderFifoQueue(fpLdTailDepth, numWakeupPorts, dispatchWidth))
+  
+  val rdFifo     = Module(new FIFOrderFifoQueue(fpRdDepth, maxPregSz,     numWakeupPorts, dispatchWidth))
+  val ardFifo    = Module(new FIFOrderFifoQueue(fpArdDepth, maxPregSz,    numWakeupPorts, dispatchWidth))
+  val ldTailFifo = Module(new FIFOrderFifoQueue(fpLdTailDepth, maxPregSz, numWakeupPorts, dispatchWidth))
   val oooWindow  = Module(new IssueUnitCollapsing(fpConvIssueParam.get, numWakeupPorts))
 
   val fifos = Seq(rdFifo, ardFifo, ldTailFifo)
@@ -89,7 +91,7 @@ class IssueUnitFpFIFOrder(
 
   for (w <- 0 until issueWidth) {
     io.iss_valids(w) := false.B
-    io.iss_uops(w)   := NullMicroOp
+    io.iss_uops(w)   := NullMicroOp()
   }
 
   val fifo_heads = Seq(rdFifo.io, ardFifo.io, ldTailFifo.io)

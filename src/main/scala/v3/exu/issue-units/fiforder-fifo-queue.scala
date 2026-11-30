@@ -10,6 +10,7 @@ import boom.v3.util.{IsKilledByBranch, UpdateBrMask}
 
 class FIFOrderFifoIO(
   val depth: Int,
+  val pregSz: Int,
   val numWakeupPorts: Int,
   val dispatchWidth: Int)
   (implicit p: Parameters) extends BoomBundle
@@ -38,22 +39,23 @@ class FIFOrderFifoIO(
  */
 class FIFOrderFifoQueue(
   val depth: Int,
+  val pregSz: Int,
   val numWakeupPorts: Int,
   val dispatchWidth: Int)
   (implicit p: Parameters)
   extends BoomModule
 {
-  val io = IO(new FIFOrderFifoIO(depth, numWakeupPorts, dispatchWidth))
+  val io = IO(new FIFOrderFifoIO(depth, pregSz, numWakeupPorts, dispatchWidth))
 
   if (depth == 0) {
     io.head_valid := false.B
     io.head_ready := false.B
-    io.head_uop   := NullMicroOp
+    io.head_uop   := NullMicroOp()
     io.dis_ready.foreach(_ := false.B)
     io.empty      := true.B
   } else {
     val valids = RegInit(VecInit(Seq.fill(depth)(false.B)))
-    val uops   = RegInit(VecInit(Seq.fill(depth)(NullMicroOp)))
+    val uops   = RegInit(VecInit(Seq.fill(depth)(NullMicroOp())))
     val p1s    = RegInit(VecInit(Seq.fill(depth)(false.B)))
     val p2s    = RegInit(VecInit(Seq.fill(depth)(false.B)))
     val p3s    = RegInit(VecInit(Seq.fill(depth)(false.B)))
@@ -68,10 +70,10 @@ class FIFOrderFifoQueue(
     val updated_p3      = Wire(Vec(depth, Bool()))
 
     for (i <- 0 until depth) {
-      val killed  = IsKilledByBranch(io.brupdate, io.flush_pipeline, uops(i))
+      val killed  = IsKilledByBranch(io.brupdate, uops(i))
       val granted = (i == 0).B && io.head_grant
 
-      surviving_valid(i) := valids(i) && !killed && !granted
+      surviving_valid(i) := valids(i) && !killed && !granted && !io.flush_pipeline && !io.flush_pipeline
 
       var w_p1 = p1s(i)
       var w_p2 = p2s(i)
@@ -106,8 +108,8 @@ class FIFOrderFifoQueue(
     val enq_p3    = Wire(Vec(dispatchWidth, Bool()))
 
     for (w <- 0 until dispatchWidth) {
-      val killed = IsKilledByBranch(io.brupdate, io.flush_pipeline, io.enq_uops(w).bits)
-      enq_valid(w) := io.enq_uops(w).valid && !killed
+      val killed = IsKilledByBranch(io.brupdate, io.enq_uops(w).bits)
+      enq_valid(w) := io.enq_uops(w).valid && !killed && !io.flush_pipeline && !io.flush_pipeline
 
       // Note: core.scala/rename already masks prs3_busy with frs3_en,
       // and we explicitly enforce !frs3_en => ready here for safety.
@@ -156,7 +158,7 @@ class FIFOrderFifoQueue(
     }
 
     val next_valids = WireInit(VecInit(Seq.fill(depth)(false.B)))
-    val next_uops   = WireInit(VecInit(Seq.fill(depth)(NullMicroOp)))
+    val next_uops   = WireInit(VecInit(Seq.fill(depth)(NullMicroOp())))
     val next_p1s    = WireInit(VecInit(Seq.fill(depth)(false.B)))
     val next_p2s    = WireInit(VecInit(Seq.fill(depth)(false.B)))
     val next_p3s    = WireInit(VecInit(Seq.fill(depth)(false.B)))
@@ -183,7 +185,7 @@ class FIFOrderFifoQueue(
     when (io.flush_pipeline) {
       for (i <- 0 until depth) {
         valids(i) := false.B
-        uops(i)   := NullMicroOp
+        uops(i)   := NullMicroOp()
         p1s(i)    := false.B
         p2s(i)    := false.B
         p3s(i)    := false.B
