@@ -55,6 +55,11 @@ class FpPipeline(implicit p: Parameters) extends BoomModule with tile.HasFPUPara
     val debug_wb_wdata   = Output(Vec(numWakeupPorts, UInt((fLen+1).W)))
   })
 
+  // Separate ports so they are absent from the baseline FP pipeline. An Option
+  // inside the main bundle would not be a port.
+  val fiforder_fp_busy = if (fifoOrder.enableFp) Some(IO(Input(UInt(numFpPhysRegs.W)))) else None
+  val fiforder_dis_valids = if (fifoOrder.enableFp) Some(IO(Input(UInt(dispatchWidth.W)))) else None
+
   //**********************************
   // construct all of the modules
 
@@ -69,6 +74,11 @@ class FpPipeline(implicit p: Parameters) extends BoomModule with tile.HasFPUPara
       numWakeupPorts))
   }
   issue_unit.suggestName("fp_issue_unit")
+  if (fifoOrder.enableFp) {
+    val fu = issue_unit.asInstanceOf[IssueUnitFpFIFOrder]
+    fu.fiforder_fp_busy := fiforder_fp_busy.get
+    fu.fiforder_dis_valids := fiforder_dis_valids.get
+  }
   val fregfile       = Module(new RegisterFileSynthesizable(numFpPhysRegs,
                          exe_units.numFrfReadPorts,
                          exe_units.numFrfWritePorts + memWidth,

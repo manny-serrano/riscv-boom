@@ -2,7 +2,6 @@ package boom.v3.exu
 
 import chisel3._
 import chisel3.util._
-import chisel3.util.experimental.BoringUtils
 
 import org.chipsalliance.cde.config.Parameters
 
@@ -29,8 +28,11 @@ class IssueUnitFpFIFOrder(
   val dispatchWidth = params.dispatchWidth
 
   val io = IO(new IssueUnitIO(issueWidth, numWakeupPorts, dispatchWidth))
+  // Present only on this unit, so the baseline FP issue unit's ports stay unchanged.
+  // These are the rename busy-table bits. Residents consult them; the table is not copied.
+  val fiforder_fp_busy = IO(Input(UInt(numFpPhysRegs.W)))
+  val fiforder_dis_valids = IO(Input(UInt(dispatchWidth.W)))
 
-  
   val rdFifo     = Module(new FIFOrderFifoQueue(fpRdDepth, maxPregSz,     numWakeupPorts, dispatchWidth))
   val ardFifo    = Module(new FIFOrderFifoQueue(fpArdDepth, maxPregSz,    numWakeupPorts, dispatchWidth))
   val ldTailFifo = Module(new FIFOrderFifoQueue(fpLdTailDepth, maxPregSz, numWakeupPorts, dispatchWidth))
@@ -38,14 +40,10 @@ class IssueUnitFpFIFOrder(
 
   val fifos = Seq(rdFifo, ardFifo, ldTailFifo)
 
-  // Same bits the FP rename busy table already keeps. No second copy to flush.
-  val fpBusy = Wire(UInt(numFpPhysRegs.W))
-  BoringUtils.addSink(fpBusy, "fiforderFpBusy", disableDedup = true)
-
   // Broadcast common control/wakeup signals
   for (f <- fifos) {
     f.io.wakeup_ports   := io.wakeup_ports
-    f.io.fp_busy        := fpBusy
+    f.io.fp_busy        := fiforder_fp_busy
     f.io.brupdate       := io.brupdate
     f.io.flush_pipeline := io.flush_pipeline
   }
@@ -135,12 +133,10 @@ class IssueUnitFpFIFOrder(
 
   io.event_empty := rdFifo.io.empty && ardFifo.io.empty && ldTailFifo.io.empty && oooWindow.io.event_empty
 
-  // Dispatch-fire is the only valid the issue port sees. The core bores the
+  // Dispatch-fire is the only valid the issue port sees. The core forwards the
   // pre-stall dispatch valids so a full FIFO can be counted while the uop waits.
   require(dispatchWidth == coreWidth)
-  val disValidsU = Wire(UInt(dispatchWidth.W))
-  BoringUtils.addSink(disValidsU, "fiforderFpDisValids", disableDedup = true)
-  val disValids = VecInit(disValidsU.asBools)
+  val disValids = VecInit(fiforder_dis_valids.asBools)
 
   val cntOoo  = RegInit(0.U(32.W))
   val cntRd   = RegInit(0.U(32.W))
