@@ -226,9 +226,13 @@ class FIFOrderFifoQueue(
     io.head_ready := valids(0) && p1s(0) && p2s(0) && (p3s(0) || !uops(0).frs3_en) && !io.flush_pipeline
     io.head_uop   := uops(0)
 
-    val num_free = depth.U - PopCount(surviving_valid)
+    // Ready is the slot count the next dispatch can use. next_valids already
+    // includes this cycle's enqueues; counting only survivors advertises the
+    // pre-enqueue free count for one extra cycle and the packer drops the
+    // overflow after those uops have entered the ROB.
+    val free_next = depth.U - PopCount(next_valids)
     for (w <- 0 until dispatchWidth) {
-      io.dis_ready(w) := RegNext(num_free > w.U, false.B)
+      io.dis_ready(w) := RegNext(free_next > w.U, false.B)
     }
 
     io.empty := !valids.reduce(_ || _)
