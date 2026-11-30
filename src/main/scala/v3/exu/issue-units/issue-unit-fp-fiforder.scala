@@ -38,9 +38,14 @@ class IssueUnitFpFIFOrder(
 
   val fifos = Seq(rdFifo, ardFifo, ldTailFifo)
 
+  // Same bits the FP rename busy table already keeps. No second copy to flush.
+  val fpBusy = Wire(UInt(numFpPhysRegs.W))
+  BoringUtils.addSink(fpBusy, "fiforderFpBusy", disableDedup = true)
+
   // Broadcast common control/wakeup signals
   for (f <- fifos) {
     f.io.wakeup_ports   := io.wakeup_ports
+    f.io.fp_busy        := fpBusy
     f.io.brupdate       := io.brupdate
     f.io.flush_pipeline := io.flush_pipeline
   }

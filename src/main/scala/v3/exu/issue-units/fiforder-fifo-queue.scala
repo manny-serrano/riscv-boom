@@ -17,6 +17,8 @@ class FIFOrderFifoIO(
 {
   val enq_uops       = Input(Vec(dispatchWidth, Valid(new MicroOp())))
   val wakeup_ports   = Input(Vec(numWakeupPorts, Valid(new IqWakeup(pregSz))))
+  // FP rename busy table. Bit set means that physical register has not written back.
+  val fp_busy        = Input(UInt(numFpPhysRegs.W))
   val brupdate       = Input(new BrUpdateInfo())
   val flush_pipeline = Input(Bool())
 
@@ -63,7 +65,9 @@ class FIFOrderFifoQueue(
     val p3s    = RegInit(VecInit(Seq.fill(depth)(false.B)))
 
     
-    // 1. Wakeup and Branch Squash Evaluation for Existing Entries
+    // 1. Branch squash. Ready bits travel with the uop and are not compared
+    // against the wakeup ports here; only the entry that will be head next
+    // cycle does that, below.
 
     val surviving_valid = Wire(Vec(depth, Bool()))
     val updated_uops    = Wire(Vec(depth, new MicroOp()))
@@ -75,33 +79,18 @@ class FIFOrderFifoQueue(
       val killed  = IsKilledByBranch(io.brupdate, uops(i))
       val granted = (i == 0).B && io.head_grant
 
-      surviving_valid(i) := valids(i) && !killed && !granted && !io.flush_pipeline && !io.flush_pipeline
-
-      var w_p1 = p1s(i)
-      var w_p2 = p2s(i)
-      var w_p3 = p3s(i)
-      for (w <- 0 until numWakeupPorts) {
-        when (io.wakeup_ports(w).valid && (io.wakeup_ports(w).bits.pdst === uops(i).prs1)) {
-          w_p1 = true.B
-        }
-        when (io.wakeup_ports(w).valid && (io.wakeup_ports(w).bits.pdst === uops(i).prs2)) {
-          w_p2 = true.B
-        }
-        when (io.wakeup_ports(w).valid && (io.wakeup_ports(w).bits.pdst === uops(i).prs3)) {
-          w_p3 = true.B
-        }
-      }
-
-      updated_p1(i)   := w_p1
-      updated_p2(i)   := w_p2
-      updated_p3(i)   := w_p3
-      updated_uops(i) := UpdateBrMask(io.brupdate, uops(i))
-      updated_uops(i).prs1_busy := !w_p1
-      updated_uops(i).prs2_busy := !w_p2
-      updated_uops(i).prs3_busy := !w_p3
+      surviving_valid(i) := valids(i) && !killed && !granted && !io.flush_pipeline
+      updated_p1(i)      := p1s(i)
+      updated_p2(i)      := p2s(i)
+      updated_p3(i)      := p3s(i)
+      updated_uops(i)    := UpdateBrMask(io.brupdate, uops(i))
+      updated_uops(i).prs1_busy := !p1s(i)
+      updated_uops(i).prs2_busy := !p2s(i)
+      updated_uops(i).prs3_busy := !p3s(i)
     }
 
-    // 2. Wakeup & Branch Check on Incoming Dispatched Uops
+    // 2. Incoming uops capture dispatch-time readiness. A same-cycle wakeup is
+    // resolved only if this uop actually becomes the head.
 
     val enq_valid = Wire(Vec(dispatchWidth, Bool()))
     val enq_uop   = Wire(Vec(dispatchWidth, new MicroOp()))
@@ -111,30 +100,16 @@ class FIFOrderFifoQueue(
 
     for (w <- 0 until dispatchWidth) {
       val killed = IsKilledByBranch(io.brupdate, io.enq_uops(w).bits)
-      enq_valid(w) := io.enq_uops(w).valid && !killed && !io.flush_pipeline && !io.flush_pipeline
-
-      // Note: core.scala/rename already masks prs3_busy with frs3_en,
-      // and we explicitly enforce !frs3_en => ready here for safety.
-      var p1 = !io.enq_uops(w).bits.prs1_busy
-      var p2 = !io.enq_uops(w).bits.prs2_busy
-      var p3 = !io.enq_uops(w).bits.prs3_busy || !io.enq_uops(w).bits.frs3_en
-
-      for (wp <- 0 until numWakeupPorts) {
-        when (io.wakeup_ports(wp).valid && (io.wakeup_ports(wp).bits.pdst === io.enq_uops(w).bits.prs1)) {
-          p1 = true.B
-        }
-        when (io.wakeup_ports(wp).valid && (io.wakeup_ports(wp).bits.pdst === io.enq_uops(w).bits.prs2)) {
-          p2 = true.B
-        }
-        when (io.wakeup_ports(wp).valid && (io.wakeup_ports(wp).bits.pdst === io.enq_uops(w).bits.prs3)) {
-          p3 = true.B
-        }
-      }
-
+      val enq_u  = io.enq_uops(w).bits
+      enq_valid(w) := io.enq_uops(w).valid && !killed && !io.flush_pipeline
+      // core.scala already masks prs3_busy with frs3_en.
+      val p1 = !enq_u.prs1_busy || enq_u.lrs1_rtype =/= RT_FLT
+      val p2 = !enq_u.prs2_busy || enq_u.lrs2_rtype =/= RT_FLT
+      val p3 = !enq_u.prs3_busy || !enq_u.frs3_en
       enq_p1(w)  := p1
       enq_p2(w)  := p2
       enq_p3(w)  := p3
-      enq_uop(w) := UpdateBrMask(io.brupdate, io.enq_uops(w).bits)
+      enq_uop(w) := UpdateBrMask(io.brupdate, enq_u)
       enq_uop(w).prs1_busy := !p1
       enq_uop(w).prs2_busy := !p2
       enq_uop(w).prs3_busy := !p3
@@ -182,6 +157,51 @@ class FIFOrderFifoQueue(
           next_p3s(i)    := comb_p3(i + j)
         }
       }
+    }
+
+    // The uop that lands in slot 0 checks the wakeup ports and, if it was
+    // already waiting in the FIFO, the FP rename busy table. A uop that
+    // enters the head directly from dispatch does not read the busy table:
+    // that register still shows the previous owner of the preg until this
+    // cycle's allocation marks it busy. Issue uses the registered ready
+    // bits, so a wakeup observed here issues on the following cycle.
+    val head_uop = Wire(new MicroOp())
+    val head_p1  = Wire(Bool())
+    val head_p2  = Wire(Bool())
+    val head_p3  = Wire(Bool())
+    val head_resident = Wire(Bool())
+    head_uop := comb_uop(0)
+    head_p1  := comb_p1(0)
+    head_p2  := comb_p2(0)
+    head_p3  := comb_p3(0)
+    head_resident := true.B
+    for (j <- 1 until totalSlots) {
+      when (shamts_oh(j) === (1.U << (j - 1))) {
+        head_uop := comb_uop(j)
+        head_p1  := comb_p1(j)
+        head_p2  := comb_p2(j)
+        head_p3  := comb_p3(j)
+        head_resident := (j < depth).B
+      }
+    }
+
+    def woken(prs: UInt): Bool =
+      io.wakeup_ports.map(w => w.valid && w.bits.pdst === prs).foldLeft(false.B)(_ || _)
+    def scoreboardReady(prs: UInt): Bool =
+      head_resident && !io.fp_busy(prs(fpregSz - 1, 0))
+    def srcReady(captured: Bool, prs: UInt, used: Bool): Bool =
+      Mux(used, captured || woken(prs) || scoreboardReady(prs), true.B)
+
+    when (next_valids(0)) {
+      val p1 = srcReady(head_p1, head_uop.prs1, head_uop.lrs1_rtype === RT_FLT)
+      val p2 = srcReady(head_p2, head_uop.prs2, head_uop.lrs2_rtype === RT_FLT)
+      val p3 = srcReady(head_p3, head_uop.prs3, head_uop.frs3_en)
+      next_p1s(0) := p1
+      next_p2s(0) := p2
+      next_p3s(0) := p3
+      next_uops(0).prs1_busy := !p1
+      next_uops(0).prs2_busy := !p2
+      next_uops(0).prs3_busy := !p3
     }
 
     when (io.flush_pipeline) {
