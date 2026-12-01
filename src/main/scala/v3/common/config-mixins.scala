@@ -565,7 +565,8 @@ class WithSWBPD extends Config((site, here, up) => {
 class WithFpFIFOrder(
   rdDepth: Int = 4,
   ardDepth: Int = 4,
-  ldTailDepth: Int = 4) extends Config((site, here, up) => {
+  ldTailDepth: Int = 4,
+  fifoIssueWidth: Int = 3) extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(
       core = tp.tileParams.core.copy(
@@ -573,7 +574,8 @@ class WithFpFIFOrder(
           enableFp = true,
           fpRdDepth = rdDepth,
           fpArdDepth = ardDepth,
-          fpLdTailDepth = ldTailDepth
+          fpLdTailDepth = ldTailDepth,
+          fifoIssueWidth = fifoIssueWidth
         )
       )
     ))
