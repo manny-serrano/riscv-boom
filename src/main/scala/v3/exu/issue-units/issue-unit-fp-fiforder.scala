@@ -157,6 +157,12 @@ class IssueUnitFpFIFOrder(
   val maxRd   = RegInit(0.U(rdFifo.io.occupancy.getWidth.W))
   val maxAr   = RegInit(0.U(ardFifo.io.occupancy.getWidth.W))
   val maxLd   = RegInit(0.U(ldTailFifo.io.occupancy.getWidth.W))
+  // Cycles the conventional window told dispatch it had no free entry.
+  val convFull = RegInit(0.U(32.W))
+  // Dispatch groups held up because one queue was full while another uop in the
+  // group targeted a queue that had room. The ready signal is the AND of every queue.
+  val splitGroups = RegInit(0.U(32.W))
+  val splitUops   = RegInit(0.U(32.W))
 
   // One assignment per counter. A when-loop of `cnt := cnt + 1` is last-connect,
   // so a dispatch group of four uops used to increment by one.
@@ -175,6 +181,29 @@ class IssueUnitFpFIFOrder(
   stallRd := stallRd + classStall(FIFOClass.R_AT_D, rdFifo.io.dis_ready)
   stallAr := stallAr + classStall(FIFOClass.AR_AT_D, ardFifo.io.dis_ready)
   stallLd := stallLd + classStall(FIFOClass.LD_TAIL, ldTailFifo.io.dis_ready)
+
+  val rdReady = if (fpRdDepth > 0)     rdFifo.io.dis_ready          else VecInit(Seq.fill(dispatchWidth)(true.B))
+  val arReady = if (fpArdDepth > 0)    ardFifo.io.dis_ready         else VecInit(Seq.fill(dispatchWidth)(true.B))
+  val ldReady = if (fpLdTailDepth > 0) ldTailFifo.io.dis_ready      else VecInit(Seq.fill(dispatchWidth)(true.B))
+  val ooReady = oooWindow.io.dis_uops.map(_.ready)
+  convFull := convFull + !ooReady(0)
+
+  // Slot w can enter its own queue, but the AND of every queue is false because some other queue is full.
+  val splitHit = VecInit((0 until dispatchWidth).map { w =>
+    val u = io.dis_uops(w)
+    val fpUop = (u.bits.iq_type & IQT_FP) =/= 0.U && u.bits.uopc =/= uopSTA
+    val cls = u.bits.fClass
+    val own = Mux(cls === FIFOClass.R_AT_D, rdReady(w),
+              Mux(cls === FIFOClass.AR_AT_D, arReady(w),
+              Mux(cls === FIFOClass.LD_TAIL, ldReady(w), ooReady(w))))
+    val otherFull = Mux(cls === FIFOClass.R_AT_D, !arReady(w) || !ldReady(w) || !ooReady(w),
+                    Mux(cls === FIFOClass.AR_AT_D, !rdReady(w) || !ldReady(w) || !ooReady(w),
+                    Mux(cls === FIFOClass.LD_TAIL, !rdReady(w) || !arReady(w) || !ooReady(w),
+                        !rdReady(w) || !arReady(w) || !ldReady(w))))
+    disValids(w) && !u.valid && fpUop && own && otherFull
+  })
+  splitUops := splitUops + PopCount(splitHit)
+  splitGroups := splitGroups + splitHit.asUInt.orR
 
   when (rdFifo.io.occupancy > maxRd) { maxRd := rdFifo.io.occupancy }
   when (ardFifo.io.occupancy > maxAr) { maxAr := ardFifo.io.occupancy }
@@ -205,6 +234,6 @@ class IssueUnitFpFIFOrder(
   val doPrint = (cycle === 4095.U && dispatched =/= 0.U) || (idle === 64.U && dispatched =/= lastPrint)
   when (doPrint) {
     lastPrint := dispatched
-    printf(p"FIFOrder FP counts OOO=$cntOoo RD=$cntRd AR=$cntAr LD=$cntLd stalls RD=$stallRd AR=$stallAr LD=$stallLd max RD=$maxRd AR=$maxAr LD=$maxLd\n")
+    printf(p"FIFOrder FP counts OOO=$cntOoo RD=$cntRd AR=$cntAr LD=$cntLd stalls RD=$stallRd AR=$stallAr LD=$stallLd max RD=$maxRd AR=$maxAr LD=$maxLd convFull=$convFull splitGroups=$splitGroups splitUops=$splitUops\n")
   }
 }
