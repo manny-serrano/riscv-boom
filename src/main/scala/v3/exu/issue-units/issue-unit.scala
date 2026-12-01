@@ -99,6 +99,11 @@ class IssueUnitIO(
  * @param numWakeupPorts number of wakeup ports for issue unit
  * @param iqType type of issue queue (mem, int, fp)
  */
+trait HasIssueUnitIO extends BoomModule {
+  val io: IssueUnitIO
+  val issueWidth: Int
+}
+
 abstract class IssueUnit(
   val numIssueSlots: Int,
   val issueWidth: Int,
@@ -108,6 +113,7 @@ abstract class IssueUnit(
   (implicit p: Parameters)
   extends BoomModule
   with IssueUnitConstants
+  with HasIssueUnitIO
 {
   val io = IO(new IssueUnitIO(issueWidth, numWakeupPorts, dispatchWidth))
 
