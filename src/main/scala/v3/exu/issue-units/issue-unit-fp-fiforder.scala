@@ -149,20 +149,23 @@ class IssueUnitFpFIFOrder(
   val maxAr   = RegInit(0.U(ardFifo.io.occupancy.getWidth.W))
   val maxLd   = RegInit(0.U(ldTailFifo.io.occupancy.getWidth.W))
 
-  for (w <- 0 until dispatchWidth) {
+  // One assignment per counter. A when-loop of `cnt := cnt + 1` is last-connect,
+  // so a dispatch group of four uops used to increment by one.
+  cntRd  := cntRd  + rdFifo.io.enq_count
+  cntAr  := cntAr  + ardFifo.io.enq_count
+  cntLd  := cntLd  + ldTailFifo.io.enq_count
+  cntOoo := cntOoo + PopCount((0 until dispatchWidth).map { w =>
+    oooWindow.io.dis_uops(w).valid
+  })
+
+  def classStall(cls: UInt, ready: Vec[Bool]): UInt = PopCount((0 until dispatchWidth).map { w =>
     val u = io.dis_uops(w)
     val fpUop = (u.bits.iq_type & IQT_FP) =/= 0.U && u.bits.uopc =/= uopSTA
-    val isRd  = fpUop && u.bits.fClass === FIFOClass.R_AT_D
-    val isAr  = fpUop && u.bits.fClass === FIFOClass.AR_AT_D
-    val isLd  = fpUop && u.bits.fClass === FIFOClass.LD_TAIL
-    when (u.valid && isRd) { cntRd := cntRd + 1.U }
-    when (u.valid && isAr) { cntAr := cntAr + 1.U }
-    when (u.valid && isLd) { cntLd := cntLd + 1.U }
-    when (u.valid && !isRd && !isAr && !isLd) { cntOoo := cntOoo + 1.U }
-    when (disValids(w) && !u.valid && isRd && !rdFifo.io.dis_ready(w)) { stallRd := stallRd + 1.U }
-    when (disValids(w) && !u.valid && isAr && !ardFifo.io.dis_ready(w)) { stallAr := stallAr + 1.U }
-    when (disValids(w) && !u.valid && isLd && !ldTailFifo.io.dis_ready(w)) { stallLd := stallLd + 1.U }
-  }
+    disValids(w) && !u.valid && fpUop && u.bits.fClass === cls && !ready(w)
+  })
+  stallRd := stallRd + classStall(FIFOClass.R_AT_D, rdFifo.io.dis_ready)
+  stallAr := stallAr + classStall(FIFOClass.AR_AT_D, ardFifo.io.dis_ready)
+  stallLd := stallLd + classStall(FIFOClass.LD_TAIL, ldTailFifo.io.dis_ready)
 
   when (rdFifo.io.occupancy > maxRd) { maxRd := rdFifo.io.occupancy }
   when (ardFifo.io.occupancy > maxAr) { maxAr := ardFifo.io.occupancy }

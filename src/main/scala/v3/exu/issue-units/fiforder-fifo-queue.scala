@@ -32,6 +32,8 @@ class FIFOrderFifoIO(
   val dis_ready      = Output(Vec(dispatchWidth, Bool()))
   val empty          = Output(Bool())
   val occupancy      = Output(UInt(math.max(log2Ceil(depth + 1), 1).W))
+  // Uops that pass the kill/flush filter and are presented to the packer this cycle.
+  val enq_count      = Output(UInt(log2Ceil(dispatchWidth + 1).W))
 }
 
 /**
@@ -57,6 +59,7 @@ class FIFOrderFifoQueue(
     io.dis_ready.foreach(_ := false.B)
     io.empty      := true.B
     io.occupancy  := 0.U
+    io.enq_count  := 0.U
   } else {
     val valids = RegInit(VecInit(Seq.fill(depth)(false.B)))
     val uops   = RegInit(VecInit(Seq.fill(depth)(NullMicroOp())))
@@ -237,5 +240,6 @@ class FIFOrderFifoQueue(
 
     io.empty := !valids.reduce(_ || _)
     io.occupancy := PopCount(valids)
+    io.enq_count := PopCount(enq_valid)
   }
 }
