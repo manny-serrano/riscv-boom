@@ -12,7 +12,8 @@ class FIFOrderFifoIO(
   val depth: Int,
   val pregSz: Int,
   val numWakeupPorts: Int,
-  val dispatchWidth: Int)
+  val dispatchWidth: Int,
+  val issueWidth: Int)
   (implicit p: Parameters) extends BoomBundle
 {
   val enq_uops       = Input(Vec(dispatchWidth, Valid(new MicroOp())))
@@ -22,11 +23,12 @@ class FIFOrderFifoIO(
   val brupdate       = Input(new BrUpdateInfo())
   val flush_pipeline = Input(Bool())
 
-  // Head-of-line issue interface (index 0)
-  val head_valid     = Output(Bool())
-  val head_ready     = Output(Bool())
-  val head_uop       = Output(new MicroOp())
-  val head_grant     = Input(Bool())
+  // Oldest issueWidth entries. Entry 0 is the head. A grant is a prefix:
+  // entry i leaves only when every older entry leaves in the same cycle.
+  val iss_valid      = Output(Vec(issueWidth, Bool()))
+  val iss_ready      = Output(Vec(issueWidth, Bool()))
+  val iss_uop        = Output(Vec(issueWidth, new MicroOp()))
+  val iss_grant      = Input(Vec(issueWidth, Bool()))
 
   // Registered dispatch readiness for up to dispatchWidth simultaneous enqueues
   val dis_ready      = Output(Vec(dispatchWidth, Bool()))
@@ -46,16 +48,18 @@ class FIFOrderFifoQueue(
   val depth: Int,
   val pregSz: Int,
   val numWakeupPorts: Int,
-  val dispatchWidth: Int)
+  val dispatchWidth: Int,
+  val issueWidth: Int)
   (implicit p: Parameters)
   extends BoomModule
 {
-  val io = IO(new FIFOrderFifoIO(depth, pregSz, numWakeupPorts, dispatchWidth))
+  require(issueWidth >= 1)
+  val io = IO(new FIFOrderFifoIO(depth, pregSz, numWakeupPorts, dispatchWidth, issueWidth))
 
   if (depth == 0) {
-    io.head_valid := false.B
-    io.head_ready := false.B
-    io.head_uop   := NullMicroOp()
+    io.iss_valid.foreach(_ := false.B)
+    io.iss_ready.foreach(_ := false.B)
+    io.iss_uop.foreach(_ := NullMicroOp())
     io.dis_ready.foreach(_ := false.B)
     io.empty      := true.B
     io.occupancy  := 0.U
@@ -69,8 +73,8 @@ class FIFOrderFifoQueue(
 
     
     // 1. Branch squash. Ready bits travel with the uop and are not compared
-    // against the wakeup ports here; only the entry that will be head next
-    // cycle does that, below.
+    // against the wakeup ports here; the entries that will sit in the issue
+    // window next cycle do that, below.
 
     val surviving_valid = Wire(Vec(depth, Bool()))
     val updated_uops    = Wire(Vec(depth, new MicroOp()))
@@ -78,9 +82,17 @@ class FIFOrderFifoQueue(
     val updated_p2      = Wire(Vec(depth, Bool()))
     val updated_p3      = Wire(Vec(depth, Bool()))
 
+    // A grant on entry i is ignored unless entries 0..i-1 are granted too,
+    // so a younger ready uop cannot leave ahead of a blocked head.
+    val grant_prefix = Wire(Vec(depth, Bool()))
+    grant_prefix(0) := true.B
+    for (i <- 1 until depth) {
+      grant_prefix(i) := grant_prefix(i - 1) && (if (i - 1 < issueWidth) io.iss_grant(i - 1) else false.B)
+    }
+
     for (i <- 0 until depth) {
       val killed  = IsKilledByBranch(io.brupdate, uops(i))
-      val granted = (i == 0).B && io.head_grant
+      val granted = if (i < issueWidth) io.iss_grant(i) && grant_prefix(i) else false.B
 
       surviving_valid(i) := valids(i) && !killed && !granted && !io.flush_pipeline
       updated_p1(i)      := p1s(i)
@@ -93,7 +105,7 @@ class FIFOrderFifoQueue(
     }
 
     // 2. Incoming uops capture dispatch-time readiness. A same-cycle wakeup is
-    // resolved only if this uop actually becomes the head.
+    // resolved only for a uop that lands in the issue window.
 
     val enq_valid = Wire(Vec(dispatchWidth, Bool()))
     val enq_uop   = Wire(Vec(dispatchWidth, new MicroOp()))
@@ -142,69 +154,72 @@ class FIFOrderFifoQueue(
     val next_p1s    = WireInit(VecInit(Seq.fill(depth)(false.B)))
     val next_p2s    = WireInit(VecInit(Seq.fill(depth)(false.B)))
     val next_p3s    = WireInit(VecInit(Seq.fill(depth)(false.B)))
+    // Captured bits and residency of whatever the packer selects, before the
+    // issue-window ready override below. Reading next_p* there would loop.
+    val packed_p1       = Wire(Vec(depth, Bool()))
+    val packed_p2       = Wire(Vec(depth, Bool()))
+    val packed_p3       = Wire(Vec(depth, Bool()))
+    val packed_resident = Wire(Vec(depth, Bool()))
 
     for (i <- 0 until depth) {
+      packed_p1(i)       := comb_p1(i)
+      packed_p2(i)       := comb_p2(i)
+      packed_p3(i)       := comb_p3(i)
+      packed_resident(i) := true.B
       when (shamts_oh(i) === 0.U) {
-        next_valids(i) := comb_valid(i)
-        next_uops(i)   := comb_uop(i)
-        next_p1s(i)    := comb_p1(i)
-        next_p2s(i)    := comb_p2(i)
-        next_p3s(i)    := comb_p3(i)
+        next_valids(i)     := comb_valid(i)
+        next_uops(i)       := comb_uop(i)
+        next_p1s(i)        := comb_p1(i)
+        next_p2s(i)        := comb_p2(i)
+        next_p3s(i)        := comb_p3(i)
+        packed_p1(i)       := comb_p1(i)
+        packed_p2(i)       := comb_p2(i)
+        packed_p3(i)       := comb_p3(i)
+        packed_resident(i) := true.B
       }
       for (j <- 1 until totalSlots - i) {
         when (shamts_oh(i + j) === (1.U << (j - 1))) {
-          next_valids(i) := comb_valid(i + j)
-          next_uops(i)   := comb_uop(i + j)
-          next_p1s(i)    := comb_p1(i + j)
-          next_p2s(i)    := comb_p2(i + j)
-          next_p3s(i)    := comb_p3(i + j)
+          next_valids(i)     := comb_valid(i + j)
+          next_uops(i)       := comb_uop(i + j)
+          next_p1s(i)        := comb_p1(i + j)
+          next_p2s(i)        := comb_p2(i + j)
+          next_p3s(i)        := comb_p3(i + j)
+          packed_p1(i)       := comb_p1(i + j)
+          packed_p2(i)       := comb_p2(i + j)
+          packed_p3(i)       := comb_p3(i + j)
+          packed_resident(i) := (i + j < depth).B
         }
       }
     }
 
-    // The uop that lands in slot 0 checks the wakeup ports and, if it was
-    // already waiting in the FIFO, the FP rename busy table. A uop that
-    // enters the head directly from dispatch does not read the busy table:
+    // Each entry that can issue next cycle checks the wakeup ports and, if it
+    // was already waiting in the FIFO, the FP rename busy table. A uop that
+    // enters this window directly from dispatch does not read the busy table:
     // that register still shows the previous owner of the preg until this
     // cycle's allocation marks it busy. Issue uses the registered ready
     // bits, so a wakeup observed here issues on the following cycle.
-    val head_uop = Wire(new MicroOp())
-    val head_p1  = Wire(Bool())
-    val head_p2  = Wire(Bool())
-    val head_p3  = Wire(Bool())
-    val head_resident = Wire(Bool())
-    head_uop := comb_uop(0)
-    head_p1  := comb_p1(0)
-    head_p2  := comb_p2(0)
-    head_p3  := comb_p3(0)
-    head_resident := true.B
-    for (j <- 1 until totalSlots) {
-      when (shamts_oh(j) === (1.U << (j - 1))) {
-        head_uop := comb_uop(j)
-        head_p1  := comb_p1(j)
-        head_p2  := comb_p2(j)
-        head_p3  := comb_p3(j)
-        head_resident := (j < depth).B
-      }
-    }
-
     def woken(prs: UInt): Bool =
       io.wakeup_ports.map(w => w.valid && w.bits.pdst === prs).foldLeft(false.B)(_ || _)
-    def scoreboardReady(prs: UInt): Bool =
-      head_resident && !io.fp_busy(prs(fpregSz - 1, 0))
-    def srcReady(captured: Bool, prs: UInt, used: Bool): Bool =
-      Mux(used, captured || woken(prs) || scoreboardReady(prs), true.B)
 
-    when (next_valids(0)) {
-      val p1 = srcReady(head_p1, head_uop.prs1, head_uop.lrs1_rtype === RT_FLT)
-      val p2 = srcReady(head_p2, head_uop.prs2, head_uop.lrs2_rtype === RT_FLT)
-      val p3 = srcReady(head_p3, head_uop.prs3, head_uop.frs3_en)
-      next_p1s(0) := p1
-      next_p2s(0) := p2
-      next_p3s(0) := p3
-      next_uops(0).prs1_busy := !p1
-      next_uops(0).prs2_busy := !p2
-      next_uops(0).prs3_busy := !p3
+    val nIss = math.min(issueWidth, depth)
+    for (i <- 0 until nIss) {
+      when (next_valids(i)) {
+        val resident = packed_resident(i)
+        val u = next_uops(i)
+        def scoreboardReady(prs: UInt): Bool =
+          resident && !io.fp_busy(prs(fpregSz - 1, 0))
+        def srcReady(captured: Bool, prs: UInt, used: Bool): Bool =
+          Mux(used, captured || woken(prs) || scoreboardReady(prs), true.B)
+        val p1 = srcReady(packed_p1(i), u.prs1, u.lrs1_rtype === RT_FLT)
+        val p2 = srcReady(packed_p2(i), u.prs2, u.lrs2_rtype === RT_FLT)
+        val p3 = srcReady(packed_p3(i), u.prs3, u.frs3_en)
+        next_p1s(i) := p1
+        next_p2s(i) := p2
+        next_p3s(i) := p3
+        next_uops(i).prs1_busy := !p1
+        next_uops(i).prs2_busy := !p2
+        next_uops(i).prs3_busy := !p3
+      }
     }
 
     when (io.flush_pipeline) {
@@ -225,9 +240,17 @@ class FIFOrderFifoQueue(
 
     // 4. Head-of-Line Outputs & Registered Dispatch Backpressure
 
-    io.head_valid := valids(0) && !io.flush_pipeline
-    io.head_ready := valids(0) && p1s(0) && p2s(0) && (p3s(0) || !uops(0).frs3_en) && !io.flush_pipeline
-    io.head_uop   := uops(0)
+    for (i <- 0 until issueWidth) {
+      if (i < depth) {
+        io.iss_valid(i) := valids(i) && !io.flush_pipeline
+        io.iss_ready(i) := valids(i) && p1s(i) && p2s(i) && (p3s(i) || !uops(i).frs3_en) && !io.flush_pipeline
+        io.iss_uop(i)   := uops(i)
+      } else {
+        io.iss_valid(i) := false.B
+        io.iss_ready(i) := false.B
+        io.iss_uop(i)   := NullMicroOp()
+      }
+    }
 
     // Ready is the slot count the next dispatch can use. next_valids already
     // includes this cycle's enqueues; counting only survivors advertises the

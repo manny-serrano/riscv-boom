@@ -33,9 +33,11 @@ class IssueUnitFpFIFOrder(
   val fiforder_fp_busy = IO(Input(UInt(numFpPhysRegs.W)))
   val fiforder_dis_valids = IO(Input(UInt(dispatchWidth.W)))
 
-  val rdFifo     = Module(new FIFOrderFifoQueue(fpRdDepth, maxPregSz,     numWakeupPorts, dispatchWidth))
-  val ardFifo    = Module(new FIFOrderFifoQueue(fpArdDepth, maxPregSz,    numWakeupPorts, dispatchWidth))
-  val ldTailFifo = Module(new FIFOrderFifoQueue(fpLdTailDepth, maxPregSz, numWakeupPorts, dispatchWidth))
+  // Paper window is fifoIssueWidth (3). Clamped to the baseline FP issue width.
+  val nIss = fpFifoIssueWidth
+  val rdFifo     = Module(new FIFOrderFifoQueue(fpRdDepth, maxPregSz,     numWakeupPorts, dispatchWidth, nIss))
+  val ardFifo    = Module(new FIFOrderFifoQueue(fpArdDepth, maxPregSz,    numWakeupPorts, dispatchWidth, nIss))
+  val ldTailFifo = Module(new FIFOrderFifoQueue(fpLdTailDepth, maxPregSz, numWakeupPorts, dispatchWidth, nIss))
   val oooWindow  = Module(new IssueUnitCollapsing(fpConvIssueParam.get, numWakeupPorts))
 
   val fifos = Seq(rdFifo, ardFifo, ldTailFifo)
@@ -55,7 +57,6 @@ class IssueUnitFpFIFOrder(
   oooWindow.io.brupdate         := io.brupdate
   oooWindow.io.flush_pipeline   := io.flush_pipeline
   oooWindow.io.tsc_reg          := io.tsc_reg
-  oooWindow.io.fu_types         := io.fu_types
 
   // 1. Dispatch Steering & Backpressure
   // Conservative ready: require space in every enabled sub-queue for slot w
@@ -88,44 +89,52 @@ class IssueUnitFpFIFOrder(
   }
 
   // 2. FP Issue Port Arbitration
-  // Priority order per issue port w:
-  //   1) R@D head  ->  2) AR@D head  ->  3) LDTail head  ->  4) Conventional OoO window
-  // Note: oooWindow already selects up to issueWidth compatible uops across ports 0..issueWidth-1.
-  // If a FIFO head claims port w, we mask fu_types(w) to 0 for oooWindow so oooWindow
-  // does not double-issue onto port w.
+  // Priority: R@D, then AR@D, then LDTail, then the conventional window.
+  // Each FIFO walks from its head and stops at the first entry it cannot
+  // issue, so a not-ready head blocks every younger entry in that FIFO.
+  // One FIFO may take several ports, but never more than nIss, and the
+  // total number of ports stays at the baseline FP issue width.
 
   for (w <- 0 until issueWidth) {
     io.iss_valids(w) := false.B
     io.iss_uops(w)   := NullMicroOp()
   }
 
-  val fifo_heads = Seq(rdFifo.io, ardFifo.io, ldTailFifo.io)
-  val fifo_granted = WireInit(VecInit(Seq.fill(fifo_heads.length)(false.B)))
-  val port_taken   = Array.fill(issueWidth)(false.B)
-
-  for (fIdx <- fifo_heads.indices) {
-    val f = fifo_heads(fIdx)
-    var issued_this_fifo = false.B
-
-    for (w <- 0 until issueWidth) {
-      val can_allocate = (f.head_uop.fu_code & io.fu_types(w)) =/= 0.U
-      when (f.head_ready && !issued_this_fifo && can_allocate && !port_taken(w)) {
-        fifo_granted(fIdx) := true.B
-        io.iss_valids(w)   := true.B
-        io.iss_uops(w)     := f.head_uop
+  var portFree = VecInit(Seq.fill(issueWidth)(true.B))
+  def issuePrefix(f: FIFOrderFifoQueue): Unit = {
+    val blocked = Wire(Vec(nIss + 1, Bool()))
+    blocked(0) := false.B
+    val grants = Wire(Vec(nIss, Bool()))
+    var free = portFree
+    for (i <- 0 until nIss) {
+      val uop = f.io.iss_uop(i)
+      val matches = VecInit((0 until issueWidth).map { w =>
+        free(w) && ((uop.fu_code & io.fu_types(w)) =/= 0.U)
+      })
+      val sel = PriorityEncoderOH(matches)
+      val any = matches.asUInt.orR
+      val can = f.io.iss_valid(i) && f.io.iss_ready(i) && any && !blocked(i)
+      grants(i) := can
+      blocked(i + 1) := blocked(i) || !can
+      for (w <- 0 until issueWidth) {
+        when (can && sel(w)) {
+          io.iss_valids(w) := true.B
+          io.iss_uops(w)   := uop
+        }
       }
-      val was_taken = port_taken(w)
-      port_taken(w)    = (f.head_ready && !issued_this_fifo && can_allocate) || port_taken(w)
-      issued_this_fifo = (f.head_ready && can_allocate && !was_taken) || issued_this_fifo
+      free = VecInit((0 until issueWidth).map(w => free(w) && !(can && sel(w))))
     }
-
-    f.head_grant := fifo_granted(fIdx)
+    f.io.iss_grant := grants
+    portFree = free
   }
+  issuePrefix(rdFifo)
+  issuePrefix(ardFifo)
+  issuePrefix(ldTailFifo)
 
-  // Mask out ports claimed by FIFO heads when feeding fu_types into the conventional OoO window
+  // Ports a FIFO claimed are hidden from the conventional window.
   for (w <- 0 until issueWidth) {
-    oooWindow.io.fu_types(w) := Mux(port_taken(w), 0.U, io.fu_types(w))
-    when (!port_taken(w) && oooWindow.io.iss_valids(w)) {
+    oooWindow.io.fu_types(w) := Mux(portFree(w), io.fu_types(w), 0.U)
+    when (portFree(w) && oooWindow.io.iss_valids(w)) {
       io.iss_valids(w) := true.B
       io.iss_uops(w)   := oooWindow.io.iss_uops(w)
     }
