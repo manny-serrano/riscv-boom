@@ -106,6 +106,10 @@ object FIFOrderClassify
   def apply(
     u: MicroOp,
     slot: Int,
+    // Pre-bypass source physregs and busy bits. The bypassed copies depend on dis_fire.
+    rawPrs1: UInt, rawBusy1: Bool,
+    rawPrs2: UInt, rawBusy2: Bool,
+    rawPrs3: UInt, rawBusy3: Bool,
     valids: Vec[Bool],
     uops: Vec[MicroOp],
     olderInFifo: Seq[Bool],
@@ -131,38 +135,46 @@ object FIFOrderClassify
       }
     }
 
-    def producer(isFlt: Bool, prs: UInt): (Bool, Bool) = {
+    // hit is a same-group writer of this architectural source. The rename
+    // bypass marks that source busy, but the bypass reads dis_fire, so the
+    // busy bit here is the pre-bypass table and the hit stands in for it.
+    def producer(isFlt: Bool, prs: UInt, lrs: UInt): (Bool, Bool, Bool) = {
       val (fpLoad, fpFifo) = stored(fpValids, fpLoads, fpFifos, prs, fpregSz)
       val (intLoad, intFifo) = stored(intValids, intLoads, intFifos, prs, ipregSz)
       val tableLoad = Mux(isFlt, fpLoad, intLoad)
       val tableFifo = Mux(isFlt, fpFifo, intFifo)
       if (slot == 0) {
-        (tableLoad, tableFifo)
+        (tableLoad, tableFifo, false.B)
       } else {
+        // Match the architectural register. pdst === prs would read the
+        // dis_fire bypass and close a loop through dispatch readiness.
         val hits = (0 until slot).map { j =>
-          valids(j) && uops(j).ldst_val && uops(j).pdst === prs &&
+          valids(j) && uops(j).ldst_val && uops(j).ldst === lrs &&
             Mux(isFlt, uops(j).dst_rtype === RT_FLT, uops(j).dst_rtype === RT_FIX)
         }
         val hit = hits.reduce(_ || _)
         val sel = PriorityEncoderOH(hits.reverse).reverse
         val bypassLoad = Mux1H(sel, (0 until slot).map(j => uops(j).uopc === uopLD))
         val bypassFifo = Mux1H(sel, olderInFifo)
-        (Mux(hit, bypassLoad, tableLoad), Mux(hit, bypassFifo, tableFifo))
+        (Mux(hit, bypassLoad, tableLoad), Mux(hit, bypassFifo, tableFifo), hit)
       }
     }
 
+    // rs3 is only a source when frs3_en is set. rs1/rs2 busy is already gated
+    // by rtype in the rename stage; a same-group hit is only counted for those.
     val sources = Seq(
-      (u.prs1_busy, u.lrs1_rtype === RT_FLT, u.prs1),
-      (u.prs2_busy, u.lrs2_rtype === RT_FLT, u.prs2),
-      (u.prs3_busy, true.B, u.prs3)
+      (rawBusy1, u.lrs1_rtype === RT_FLT, rawPrs1, u.lrs1, u.lrs1_rtype === RT_FLT || u.lrs1_rtype === RT_FIX),
+      (rawBusy2, u.lrs2_rtype === RT_FLT, rawPrs2, u.lrs2, u.lrs2_rtype === RT_FLT || u.lrs2_rtype === RT_FIX),
+      (rawBusy3, true.B, rawPrs3, u.lrs3, u.frs3_en)
     )
-    val resolved = sources.map { case (busy, isFlt, prs) =>
-      val (isLoad, inFifo) = producer(isFlt, prs)
-      val other = busy && !isLoad && !inFifo
-      val load  = busy && isLoad
-      (other, load)
+    val resolved = sources.map { case (busy, isFlt, prs, lrs, live) =>
+      val (isLoad, inFifo, hit) = producer(isFlt, prs, lrs)
+      val effBusy = busy || (hit && live)
+      val other = effBusy && !isLoad && !inFifo
+      val load  = effBusy && isLoad
+      (other, load, effBusy)
     }
-    val anyBusy  = sources.map(_._1).reduce(_ || _)
+    val anyBusy  = resolved.map(_._3).reduce(_ || _)
     val anyOther = resolved.map(_._1).reduce(_ || _)
     val anyLoad  = resolved.map(_._2).reduce(_ || _)
 

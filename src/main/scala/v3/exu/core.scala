@@ -712,8 +712,16 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
 
     val fiforder_in_fifo = Wire(Vec(coreWidth, Bool()))
     for (w <- 0 until coreWidth) {
+      val i_raw = rename_stage.io.ren2_uops_prebypass(w)
+      val f_raw = if (usingFPU) fp_rename_stage.io.ren2_uops_prebypass(w) else NullMicroOp()
       val (fclass, inFifo) = FIFOrderClassify(
-        dis_uops(w), w, dis_valids, dis_uops,
+        dis_uops(w), w,
+        Mux(dis_uops(w).lrs1_rtype === RT_FLT, f_raw.prs1, i_raw.prs1),
+        i_raw.prs1_busy || f_raw.prs1_busy,
+        Mux(dis_uops(w).lrs2_rtype === RT_FLT, f_raw.prs2, i_raw.prs2),
+        i_raw.prs2_busy || f_raw.prs2_busy,
+        f_raw.prs3, f_raw.prs3_busy,
+        dis_valids, dis_uops,
         (0 until w).map(fiforder_in_fifo(_)),
         if (fpTable != null) Some(fpTable.io.valids) else None,
         if (fpTable != null) Some(fpTable.io.is_load) else None,

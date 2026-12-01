@@ -68,6 +68,9 @@ abstract class AbstractRenameStage(
     // physical specifiers available AND busy/ready status available.
     val ren2_mask = Vec(plWidth, Output(Bool())) // mask of valid instructions
     val ren2_uops = Vec(plWidth, Output(new MicroOp()))
+    // Same uops before the same-cycle rename bypass. The bypass reads dis_fire,
+    // so a consumer of these ports must not feed dis_fire.
+    val ren2_uops_prebypass = Vec(plWidth, Output(new MicroOp()))
 
     // branch resolution (execute)
     val brupdate = Input(new BrUpdateInfo())
@@ -343,6 +346,7 @@ class RenameStage(
     else       bypassed_uop := ren2_uops(w)
 
     io.ren2_uops(w) := GetNewUopAndBrMask(bypassed_uop, io.brupdate)
+    io.ren2_uops_prebypass(w) := ren2_uops(w)
   }
 
   //-------------------------------------------------------------
@@ -373,6 +377,7 @@ class PredRenameStage(
   var next_ftq_idx = current_ftq_idx
 
   for (w <- 0 until plWidth) {
+    io.ren2_uops_prebypass(w) := ren2_uops(w)
     io.ren2_uops(w) := ren2_uops(w)
 
     val is_sfb_br = ren2_uops(w).is_sfb_br && ren2_fire(w)

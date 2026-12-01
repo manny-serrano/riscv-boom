@@ -59,8 +59,24 @@ class IssueUnitFpFIFOrder(
   oooWindow.io.tsc_reg          := io.tsc_reg
 
   // 1. Dispatch Steering & Backpressure
-  // Conservative ready: require space in every enabled sub-queue for slot w
-  // (matches BOOM's 1-cycle registered dispatch readiness model).
+  // BOOM already stalls in order: slot w fires only when every older slot fires.
+  // Ready here is only this uop's own queue. A full LDTail FIFO no longer marks
+  // an R@D slot, or an integer slot, not-ready. The free-slot check counts how
+  // many earlier uops in the group target the same queue, so a prefix cannot
+  // enqueue more uops than the queue advertised last cycle.
+  require(dispatchWidth == coreWidth)
+  val disValids = VecInit(fiforder_dis_valids.asBools)
+  val rdReady = if (fpRdDepth > 0)     rdFifo.io.dis_ready     else VecInit(Seq.fill(dispatchWidth)(true.B))
+  val arReady = if (fpArdDepth > 0)    ardFifo.io.dis_ready    else VecInit(Seq.fill(dispatchWidth)(true.B))
+  val ldReady = if (fpLdTailDepth > 0) ldTailFifo.io.dis_ready else VecInit(Seq.fill(dispatchWidth)(true.B))
+  val ooReady = VecInit(oooWindow.io.dis_uops.map(_.ready))
+
+  def nthReady(ready: Vec[Bool], n: UInt): Bool =
+    MuxLookup(n, false.B)((0 until dispatchWidth).map(i => i.U -> ready(i)))
+
+  val ownHasRoom   = Wire(Vec(dispatchWidth, Bool()))
+  val ownFifoBlocks = Wire(Vec(dispatchWidth, Bool()))
+  val convCanTake  = Wire(Vec(dispatchWidth, Bool()))
 
   for (w <- 0 until dispatchWidth) {
     val u = io.dis_uops(w)
@@ -68,6 +84,20 @@ class IssueUnitFpFIFOrder(
     val is_ard    = (fpArdDepth > 0).B    && (u.bits.fClass === FIFOClass.AR_AT_D)
     val is_ldtail = (fpLdTailDepth > 0).B && (u.bits.fClass === FIFOClass.LD_TAIL)
     val is_ooo    = !is_rd && !is_ard && !is_ldtail
+    val fpSlot = disValids(w) && (u.bits.iq_type & IQT_FP) =/= 0.U
+
+    def earlier(pred: MicroOp => Bool): UInt =
+      if (w == 0) 0.U
+      else PopCount((0 until w).map { i =>
+        val p = io.dis_uops(i)
+        disValids(i) && (p.bits.iq_type & IQT_FP) =/= 0.U && pred(p.bits)
+      })
+    val earlierSame = earlier(_.fClass === u.bits.fClass)
+    val earlierOoo  = earlier(_.fClass === FIFOClass.OOO)
+    val own = Mux(u.bits.fClass === FIFOClass.R_AT_D,  nthReady(rdReady, earlierSame),
+              Mux(u.bits.fClass === FIFOClass.AR_AT_D, nthReady(arReady, earlierSame),
+              Mux(u.bits.fClass === FIFOClass.LD_TAIL, nthReady(ldReady, earlierSame),
+                                                       nthReady(ooReady, earlierSame))))
 
     rdFifo.io.enq_uops(w).valid     := u.valid && is_rd
     rdFifo.io.enq_uops(w).bits      := u.bits
@@ -81,11 +111,11 @@ class IssueUnitFpFIFOrder(
     oooWindow.io.dis_uops(w).valid  := u.valid && is_ooo
     oooWindow.io.dis_uops(w).bits   := u.bits
 
-    val rd_ok     = if (fpRdDepth > 0)     rdFifo.io.dis_ready(w)     else true.B
-    val ard_ok    = if (fpArdDepth > 0)    ardFifo.io.dis_ready(w)    else true.B
-    val ldtail_ok = if (fpLdTailDepth > 0) ldTailFifo.io.dis_ready(w) else true.B
-
-    io.dis_uops(w).ready := rd_ok && ard_ok && ldtail_ok && oooWindow.io.dis_uops(w).ready
+    // A slot that does not enter an FP queue must not block dispatch.
+    io.dis_uops(w).ready := !fpSlot || own
+    ownHasRoom(w)    := own
+    ownFifoBlocks(w) := fpSlot && u.bits.fClass =/= FIFOClass.OOO && !own
+    convCanTake(w)   := nthReady(ooReady, earlierOoo)
   }
 
   // 2. FP Issue Port Arbitration
@@ -142,11 +172,8 @@ class IssueUnitFpFIFOrder(
 
   io.event_empty := rdFifo.io.empty && ardFifo.io.empty && ldTailFifo.io.empty && oooWindow.io.event_empty
 
-  // Dispatch-fire is the only valid the issue port sees. The core forwards the
-  // pre-stall dispatch valids so a full FIFO can be counted while the uop waits.
-  require(dispatchWidth == coreWidth)
-  val disValids = VecInit(fiforder_dis_valids.asBools)
-
+  // Dispatch-fire is the only valid the issue port sees. disValids is the
+  // pre-stall mask, so a full FIFO can be counted while the uop waits.
   val cntOoo  = RegInit(0.U(32.W))
   val cntRd   = RegInit(0.U(32.W))
   val cntAr   = RegInit(0.U(32.W))
@@ -159,10 +186,11 @@ class IssueUnitFpFIFOrder(
   val maxLd   = RegInit(0.U(ldTailFifo.io.occupancy.getWidth.W))
   // Cycles the conventional window told dispatch it had no free entry.
   val convFull = RegInit(0.U(32.W))
-  // Dispatch groups held up because one queue was full while another uop in the
-  // group targeted a queue that had room. The ready signal is the AND of every queue.
+  // Stalled FP uops whose own queue had room, behind an older uop whose FIFO did not.
   val splitGroups = RegInit(0.U(32.W))
   val splitUops   = RegInit(0.U(32.W))
+  // Cycles the oldest waiting uop is blocked by its own FIFO while the conventional window has room.
+  val fallbackCycles = RegInit(0.U(32.W))
 
   // One assignment per counter. A when-loop of `cnt := cnt + 1` is last-connect,
   // so a dispatch group of four uops used to increment by one.
@@ -173,37 +201,33 @@ class IssueUnitFpFIFOrder(
     oooWindow.io.dis_uops(w).valid
   })
 
-  def classStall(cls: UInt, ready: Vec[Bool]): UInt = PopCount((0 until dispatchWidth).map { w =>
+  def classStall(cls: UInt): UInt = PopCount((0 until dispatchWidth).map { w =>
     val u = io.dis_uops(w)
     val fpUop = (u.bits.iq_type & IQT_FP) =/= 0.U && u.bits.uopc =/= uopSTA
-    disValids(w) && !u.valid && fpUop && u.bits.fClass === cls && !ready(w)
+    disValids(w) && !u.valid && fpUop && u.bits.fClass === cls && !ownHasRoom(w)
   })
-  stallRd := stallRd + classStall(FIFOClass.R_AT_D, rdFifo.io.dis_ready)
-  stallAr := stallAr + classStall(FIFOClass.AR_AT_D, ardFifo.io.dis_ready)
-  stallLd := stallLd + classStall(FIFOClass.LD_TAIL, ldTailFifo.io.dis_ready)
+  stallRd := stallRd + classStall(FIFOClass.R_AT_D)
+  stallAr := stallAr + classStall(FIFOClass.AR_AT_D)
+  stallLd := stallLd + classStall(FIFOClass.LD_TAIL)
 
-  val rdReady = if (fpRdDepth > 0)     rdFifo.io.dis_ready          else VecInit(Seq.fill(dispatchWidth)(true.B))
-  val arReady = if (fpArdDepth > 0)    ardFifo.io.dis_ready         else VecInit(Seq.fill(dispatchWidth)(true.B))
-  val ldReady = if (fpLdTailDepth > 0) ldTailFifo.io.dis_ready      else VecInit(Seq.fill(dispatchWidth)(true.B))
-  val ooReady = oooWindow.io.dis_uops.map(_.ready)
   convFull := convFull + !ooReady(0)
 
-  // Slot w can enter its own queue, but the AND of every queue is false because some other queue is full.
   val splitHit = VecInit((0 until dispatchWidth).map { w =>
     val u = io.dis_uops(w)
     val fpUop = (u.bits.iq_type & IQT_FP) =/= 0.U && u.bits.uopc =/= uopSTA
-    val cls = u.bits.fClass
-    val own = Mux(cls === FIFOClass.R_AT_D, rdReady(w),
-              Mux(cls === FIFOClass.AR_AT_D, arReady(w),
-              Mux(cls === FIFOClass.LD_TAIL, ldReady(w), ooReady(w))))
-    val otherFull = Mux(cls === FIFOClass.R_AT_D, !arReady(w) || !ldReady(w) || !ooReady(w),
-                    Mux(cls === FIFOClass.AR_AT_D, !rdReady(w) || !ldReady(w) || !ooReady(w),
-                    Mux(cls === FIFOClass.LD_TAIL, !rdReady(w) || !arReady(w) || !ooReady(w),
-                        !rdReady(w) || !arReady(w) || !ldReady(w))))
-    disValids(w) && !u.valid && fpUop && own && otherFull
+    val olderFifoBlock = if (w == 0) false.B else (0 until w).map(ownFifoBlocks(_)).reduce(_ || _)
+    disValids(w) && !u.valid && fpUop && ownHasRoom(w) && olderFifoBlock
   })
   splitUops := splitUops + PopCount(splitHit)
   splitGroups := splitGroups + splitHit.asUInt.orR
+
+  val fallbackHit = VecInit((0 until dispatchWidth).map { w =>
+    val olderWaiting = if (w == 0) false.B else (0 until w).map { i =>
+      disValids(i) && !io.dis_uops(i).valid
+    }.reduce(_ || _)
+    !olderWaiting && ownFifoBlocks(w) && convCanTake(w)
+  })
+  fallbackCycles := fallbackCycles + fallbackHit.asUInt.orR
 
   when (rdFifo.io.occupancy > maxRd) { maxRd := rdFifo.io.occupancy }
   when (ardFifo.io.occupancy > maxAr) { maxAr := ardFifo.io.occupancy }
@@ -234,6 +258,6 @@ class IssueUnitFpFIFOrder(
   val doPrint = (cycle === 4095.U && dispatched =/= 0.U) || (idle === 64.U && dispatched =/= lastPrint)
   when (doPrint) {
     lastPrint := dispatched
-    printf(p"FIFOrder FP counts OOO=$cntOoo RD=$cntRd AR=$cntAr LD=$cntLd stalls RD=$stallRd AR=$stallAr LD=$stallLd max RD=$maxRd AR=$maxAr LD=$maxLd convFull=$convFull splitGroups=$splitGroups splitUops=$splitUops\n")
+    printf(p"FIFOrder FP counts OOO=$cntOoo RD=$cntRd AR=$cntAr LD=$cntLd stalls RD=$stallRd AR=$stallAr LD=$stallLd max RD=$maxRd AR=$maxAr LD=$maxLd convFull=$convFull splitGroups=$splitGroups splitUops=$splitUops fallback=$fallbackCycles\n")
   }
 }
