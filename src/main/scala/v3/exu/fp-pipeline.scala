@@ -59,6 +59,7 @@ class FpPipeline(implicit p: Parameters) extends BoomModule with tile.HasFPUPara
   // inside the main bundle would not be a port.
   val fiforder_fp_busy = if (fifoOrder.enableFp) Some(IO(Input(UInt(numFpPhysRegs.W)))) else None
   val fiforder_dis_valids = if (fifoOrder.enableFp) Some(IO(Input(UInt(dispatchWidth.W)))) else None
+  val fiforder_fell_back = if (fifoOrder.enableFp) Some(IO(Output(Vec(dispatchWidth, Bool())))) else None
 
   //**********************************
   // construct all of the modules
@@ -78,6 +79,7 @@ class FpPipeline(implicit p: Parameters) extends BoomModule with tile.HasFPUPara
     val fu = issue_unit.asInstanceOf[IssueUnitFpFIFOrder]
     fu.fiforder_fp_busy := fiforder_fp_busy.get
     fu.fiforder_dis_valids := fiforder_dis_valids.get
+    fiforder_fell_back.get := fu.fiforder_fell_back
   }
   val fregfile       = Module(new RegisterFileSynthesizable(numFpPhysRegs,
                          exe_units.numFrfReadPorts,

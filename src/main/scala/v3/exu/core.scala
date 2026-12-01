@@ -731,7 +731,10 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
         if (intTable != null) Some(intTable.io.in_fifo) else None,
         fpregSz, ipregSz, fifoOrder.enableFp, fifoOrder.enableInt)
       dis_uops(w).fClass := fclass
-      fiforder_in_fifo(w) := inFifo
+      // A spill enters the conventional window, so younger uops in this group
+      // must not treat it as FIFO-resident.
+      val spilled = if (fifoOrder.enableFp) fp_pipeline.fiforder_fell_back.get(w) else false.B
+      fiforder_in_fifo(w) := inFifo && !spilled
     }
 
     for (w <- 0 until coreWidth) {

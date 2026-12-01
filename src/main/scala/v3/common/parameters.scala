@@ -37,7 +37,10 @@ case class FIFOrderParams(
   fpLdTailDepth: Int = 4,
   // How many entries from the head of one FIFO may issue in one cycle, in order.
   // DATE'19 Sec. IV examines 3. The FP unit clamps this to the baseline FP issue width.
-  fifoIssueWidth: Int = 3
+  fifoIssueWidth: Int = 3,
+  // When a uop's own FP FIFO is full and the conventional window has room, enqueue
+  // it there instead of stalling dispatch. Off by default: this is outside DATE'19.
+  fpFallbackToConv: Boolean = false
 )
 
 /**

@@ -32,6 +32,9 @@ class IssueUnitFpFIFOrder(
   // These are the rename busy-table bits. Residents consult them; the table is not copied.
   val fiforder_fp_busy = IO(Input(UInt(numFpPhysRegs.W)))
   val fiforder_dis_valids = IO(Input(UInt(dispatchWidth.W)))
+  // Uops steered into the conventional window because their FIFO was full.
+  // The producer table must record these as not FIFO-resident.
+  val fiforder_fell_back = IO(Output(Vec(dispatchWidth, Bool())))
 
   // Paper window is fifoIssueWidth (3). Clamped to the baseline FP issue width.
   val nIss = fpFifoIssueWidth
@@ -74,9 +77,10 @@ class IssueUnitFpFIFOrder(
   def nthReady(ready: Vec[Bool], n: UInt): Bool =
     MuxLookup(n, false.B)((0 until dispatchWidth).map(i => i.U -> ready(i)))
 
-  val ownHasRoom   = Wire(Vec(dispatchWidth, Bool()))
+  val ownHasRoom    = Wire(Vec(dispatchWidth, Bool()))
   val ownFifoBlocks = Wire(Vec(dispatchWidth, Bool()))
-  val convCanTake  = Wire(Vec(dispatchWidth, Bool()))
+  val convCanTake   = Wire(Vec(dispatchWidth, Bool()))
+  val fellBack      = Wire(Vec(dispatchWidth, Bool()))
 
   for (w <- 0 until dispatchWidth) {
     val u = io.dis_uops(w)
@@ -93,30 +97,44 @@ class IssueUnitFpFIFOrder(
         disValids(i) && (p.bits.iq_type & IQT_FP) =/= 0.U && pred(p.bits)
       })
     val earlierSame = earlier(_.fClass === u.bits.fClass)
-    val earlierOoo  = earlier(_.fClass === FIFOClass.OOO)
-    val own = Mux(u.bits.fClass === FIFOClass.R_AT_D,  nthReady(rdReady, earlierSame),
-              Mux(u.bits.fClass === FIFOClass.AR_AT_D, nthReady(arReady, earlierSame),
-              Mux(u.bits.fClass === FIFOClass.LD_TAIL, nthReady(ldReady, earlierSame),
-                                                       nthReady(ooReady, earlierSame))))
+    // Spills take a conventional entry too. dis_ready is the registered free
+    // count from last cycle (708854c3); this index keeps the group inside it.
+    val earlierConv = if (w == 0) 0.U else PopCount((0 until w).map { i =>
+      val p = io.dis_uops(i)
+      disValids(i) && (p.bits.iq_type & IQT_FP) =/= 0.U &&
+        (p.bits.fClass === FIFOClass.OOO || fellBack(i))
+    })
+    // Conventional room counts earlier OOO uops and earlier spills. A spill
+    // ahead of an OOO uop has to consume one of the free entries too.
+    val convRoom = nthReady(ooReady, earlierConv)
+    val own = Mux(is_rd,  nthReady(rdReady, earlierSame),
+              Mux(is_ard, nthReady(arReady, earlierSame),
+              Mux(is_ldtail, nthReady(ldReady, earlierSame),
+                             convRoom)))
+    val fifoClass = is_rd || is_ard || is_ldtail
+    val spill = fifoOrder.fpFallbackToConv.B && fpSlot && fifoClass && !own && convRoom
+    fellBack(w) := spill
 
-    rdFifo.io.enq_uops(w).valid     := u.valid && is_rd
+    rdFifo.io.enq_uops(w).valid     := u.valid && is_rd && !spill
     rdFifo.io.enq_uops(w).bits      := u.bits
 
-    ardFifo.io.enq_uops(w).valid    := u.valid && is_ard
+    ardFifo.io.enq_uops(w).valid    := u.valid && is_ard && !spill
     ardFifo.io.enq_uops(w).bits     := u.bits
 
-    ldTailFifo.io.enq_uops(w).valid := u.valid && is_ldtail
+    ldTailFifo.io.enq_uops(w).valid := u.valid && is_ldtail && !spill
     ldTailFifo.io.enq_uops(w).bits  := u.bits
 
-    oooWindow.io.dis_uops(w).valid  := u.valid && is_ooo
+    oooWindow.io.dis_uops(w).valid  := u.valid && (is_ooo || spill)
     oooWindow.io.dis_uops(w).bits   := u.bits
 
     // A slot that does not enter an FP queue must not block dispatch.
-    io.dis_uops(w).ready := !fpSlot || own
+    // A spill is ready: it takes a conventional slot instead of its FIFO.
+    io.dis_uops(w).ready := !fpSlot || own || spill
     ownHasRoom(w)    := own
-    ownFifoBlocks(w) := fpSlot && u.bits.fClass =/= FIFOClass.OOO && !own
-    convCanTake(w)   := nthReady(ooReady, earlierOoo)
+    ownFifoBlocks(w) := fpSlot && fifoClass && !own
+    convCanTake(w)   := convRoom
   }
+  fiforder_fell_back := fellBack
 
   // 2. FP Issue Port Arbitration
   // Priority: R@D, then AR@D, then LDTail, then the conventional window.
@@ -191,6 +209,8 @@ class IssueUnitFpFIFOrder(
   val splitUops   = RegInit(0.U(32.W))
   // Cycles the oldest waiting uop is blocked by its own FIFO while the conventional window has room.
   val fallbackCycles = RegInit(0.U(32.W))
+  // Uops that actually enqueued into the conventional window because their FIFO was full.
+  val fallbackUops = RegInit(0.U(32.W))
 
   // One assignment per counter. A when-loop of `cnt := cnt + 1` is last-connect,
   // so a dispatch group of four uops used to increment by one.
@@ -228,6 +248,9 @@ class IssueUnitFpFIFOrder(
     !olderWaiting && ownFifoBlocks(w) && convCanTake(w)
   })
   fallbackCycles := fallbackCycles + fallbackHit.asUInt.orR
+  fallbackUops := fallbackUops + PopCount((0 until dispatchWidth).map { w =>
+    io.dis_uops(w).valid && fellBack(w)
+  })
 
   when (rdFifo.io.occupancy > maxRd) { maxRd := rdFifo.io.occupancy }
   when (ardFifo.io.occupancy > maxAr) { maxAr := ardFifo.io.occupancy }
@@ -258,6 +281,6 @@ class IssueUnitFpFIFOrder(
   val doPrint = (cycle === 4095.U && dispatched =/= 0.U) || (idle === 64.U && dispatched =/= lastPrint)
   when (doPrint) {
     lastPrint := dispatched
-    printf(p"FIFOrder FP counts OOO=$cntOoo RD=$cntRd AR=$cntAr LD=$cntLd stalls RD=$stallRd AR=$stallAr LD=$stallLd max RD=$maxRd AR=$maxAr LD=$maxLd convFull=$convFull splitGroups=$splitGroups splitUops=$splitUops fallback=$fallbackCycles\n")
+    printf(p"FIFOrder FP counts OOO=$cntOoo RD=$cntRd AR=$cntAr LD=$cntLd stalls RD=$stallRd AR=$stallAr LD=$stallLd max RD=$maxRd AR=$maxAr LD=$maxLd convFull=$convFull splitGroups=$splitGroups splitUops=$splitUops fallback=$fallbackCycles fallbackUops=$fallbackUops\n")
   }
 }
