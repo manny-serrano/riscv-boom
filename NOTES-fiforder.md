@@ -41,28 +41,24 @@ The ceiling is baseline IPC 2.942, and this policy should fall short of it. The 
 
 Every program in `riscv-tests/benchmarks`, on the existing MegaBoomV3Config binary and the existing prefix-dispatch `FIFOrderFp6x4x10x12` binary (the class name uses `x` because Chipyard splits `CONFIG` on `_`). IPC is instret/cycles. The three `stats()` programs print cycles and CPI to one decimal, so their IPC is 1/CPI. Cycle change is FIFOrder relative to baseline. A benchmark uses the FP FIFOs when the final count line has a nonzero R@D, AR@D, or LDTail enqueue, or a FIFO-nonempty line. The others never enqueued into an FP issue queue.
 
-| Benchmark | Baseline cycles / IPC | FIFOrder cycles / IPC | Cycle change | Result | FP FIFOs | Final FIFOrder FP counts |
-|---|---|---|---:|---|---|---|
-| dhrystone | 72903 / 2.922 | 72903 / 2.922 | 0% | pass | no | no FP issue traffic |
-| median | 5492 / 0.848 | 5492 / 0.848 | 0% | pass | no | no FP issue traffic |
-| memcpy | 9125 / 0.605 | 9125 / 0.605 | 0% | pass | no | no FP issue traffic |
-| mm | 8304 / 2.942 | 9992 / 2.445 | +20.3% | pass | yes | OOO=18240 RD=39862 AR=19668 LD=61509 stalls RD=1759 AR=37512 LD=44947 max RD=4 AR=4 LD=10 |
-| mt-matmul | 7362 / 5.0 | 7362 / 5.0 | 0% | pass | no | no FP issue traffic |
-| mt-memcpy | 24335 / 0.588 | 24335 / 0.588 | 0% | pass | no | no FP issue traffic |
-| mt-vvadd | 5565 / 1.67, then 2805 / 3.33 | 5461 / 1.67, then 3049 / 3.33 | -1.9%, then +8.7% | pass | yes | OOO=3004 RD=133 AR=0 LD=3873 stalls RD=0 AR=0 LD=4233 max RD=1 AR=0 LD=10 |
-| multiply | 7005 / 3.828 | 7005 / 3.828 | 0% | pass | no | no FP issue traffic |
-| pmp | no mcycle print | no mcycle print | — | pass | no | no FP issue traffic |
-| qsort | 196532 / 0.625 | 196532 / 0.625 | 0% | pass | no | no FP issue traffic |
-| rsort | 47478 / 3.604 | 47478 / 3.604 | 0% | pass | no | no FP issue traffic |
-| spmv | 17323 / 1.934 | 17293 / 1.937 | -0.2% | pass | yes | OOO=12001 RD=79 AR=379 LD=1885 stalls RD=0 AR=0 LD=514 max RD=3 AR=3 LD=10 |
-| towers | 2085 / 1.597 | 2085 / 1.597 | 0% | pass | no | no FP issue traffic |
-| vec-daxpy | — | — | — | fail | no | no FP issue traffic |
-| vec-memcpy | — | — | — | fail | no | no FP issue traffic |
-| vec-sgemm | — | — | — | fail | no | no FP issue traffic |
-| vec-strcmp | — | — | — | fail | no | no FP issue traffic |
-| vvadd | 706 / 3.422 | 706 / 3.422 | 0% | pass | no | no FP issue traffic |
+| Benchmark | Baseline cycles / IPC | FIFOrder cycles / IPC | Cycle change | Result | FP FIFOs | Final FIFOrder FP counts | Fallback cycles / IPC, fallbackUops |
+|---|---|---|---:|---|---|---|---|
+| dhrystone | 72903 / 2.922 | 72903 / 2.922 | 0% | pass | no | no FP issue traffic | — |
+| median | 5492 / 0.848 | 5492 / 0.848 | 0% | pass | no | no FP issue traffic | 5492 / 0.848, no FP issue traffic |
+| memcpy | 9125 / 0.605 | 9125 / 0.605 | 0% | pass | no | no FP issue traffic | — |
+| mm | 8304 / 2.942 | 9992 / 2.445 | +20.3% | pass | yes | OOO=18240 RD=39862 AR=19668 LD=61509 stalls RD=1759 AR=37512 LD=44947 max RD=4 AR=4 LD=10 | 8880 / 2.751, 4670 |
+| mt-matmul | 7362 / 5.0 | 7362 / 5.0 | 0% | pass | no | no FP issue traffic | — |
+| mt-memcpy | 24335 / 0.588 | 24335 / 0.588 | 0% | pass | no | no FP issue traffic | — |
+| mt-vvadd | 5565 / 1.67, then 2805 / 3.33 | 5461 / 1.67, then 3049 / 3.33 | -1.9%, then +8.7% | pass | yes | OOO=3004 RD=133 AR=0 LD=3873 stalls RD=0 AR=0 LD=4233 max RD=1 AR=0 LD=10 | 5516 / 1.67, then 2961 / 3.33, 482 |
+| multiply | 7005 / 3.828 | 7005 / 3.828 | 0% | pass | no | no FP issue traffic | — |
+| pmp | no mcycle print | no mcycle print | — | pass | no | no FP issue traffic | — |
+| qsort | 196532 / 0.625 | 196532 / 0.625 | 0% | pass | no | no FP issue traffic | — |
+| rsort | 47478 / 3.604 | 47478 / 3.604 | 0% | pass | no | no FP issue traffic | — |
+| spmv | 17323 / 1.934 | 17293 / 1.937 | -0.2% | pass | yes | OOO=12001 RD=79 AR=379 LD=1885 stalls RD=0 AR=0 LD=514 max RD=3 AR=3 LD=10 | 17293 / 1.937, 80 |
+| towers | 2085 / 1.597 | 2085 / 1.597 | 0% | pass | no | no FP issue traffic | — |
+| vvadd | 706 / 3.422 | 706 / 3.422 | 0% | pass | no | no FP issue traffic | — |
 
-`mm`, `mt-vvadd` (double vectors), and `spmv` (double sparse matvec) are the three that enter the FP FIFOs. The integer programs match baseline cycle for cycle. `mt-vvadd` CPI stays in the same one-decimal bucket, so the printed IPC does not move; the cycle counts do. `pmp` exits without printing `mcycle`. The four `vec-*` programs hit tohost 1337 (unhandled trap) at the same simulation time on both binaries. MegaBoom has no V extension, and the failure is not an FP-issue difference.
+`mm`, `mt-vvadd` (double vectors), and `spmv` (double sparse matvec) are the three that enter the FP FIFOs. The integer programs match baseline cycle for cycle. `mt-vvadd` CPI stays in the same one-decimal bucket, so the printed IPC does not move; the cycle counts do. `pmp` exits without printing `mcycle`. `vec-daxpy`, `vec-memcpy`, `vec-sgemm`, and `vec-strcmp` fail identically on baseline MegaBoom (tohost 1337, no vector unit) and are excluded. The fallback column is `FIFOrderFpFallback6x4x10x12`, filled only for configs that were run. `fallbackUops` is the whole-run counter. `spmv` stays at 17293 cycles with 80 fallback uops. `mt-vvadd` moves to 5516 then 2961 cycles with 482 fallback uops.
 
 ## Fallback measurement
 
