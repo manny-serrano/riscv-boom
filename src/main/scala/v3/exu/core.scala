@@ -109,10 +109,16 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
 
   val mem_iss_unit     = Module(new IssueUnitCollapsing(memIssueParam, numIntIssueWakeupPorts))
   mem_iss_unit.suggestName("mem_issue_unit")
-  val int_iss_unit     = Module(new IssueUnitCollapsing(intIssueParam, numIntIssueWakeupPorts))
+  // FIFOrder: with enableInt the INT queue is three FIFOs plus a smaller
+  // conventional window; otherwise it is the baseline collapsing queue.
+  val int_iss_unit: HasIssueUnitIO = if (fifoOrder.enableInt) {
+    Module(new IssueUnitIntFIFOrder(intIssueParam, numIntIssueWakeupPorts))
+  } else {
+    Module(new IssueUnitCollapsing(intIssueParam, numIntIssueWakeupPorts))
+  }
   int_iss_unit.suggestName("int_issue_unit")
 
-  val issue_units      = Seq(mem_iss_unit, int_iss_unit)
+  val issue_units: Seq[HasIssueUnitIO] = Seq(mem_iss_unit, int_iss_unit)
   val dispatcher       = Module(new BasicDispatcher)
 
   val iregfile         = Module(new RegisterFileSynthesizable(
@@ -685,6 +691,12 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       fp_pipeline.fiforder_fp_busy.get := fp_rename_stage.io.debug.busytable
       fp_pipeline.fiforder_dis_valids.get := dis_valids.asUInt
     }
+    if (fifoOrder.enableInt) {
+      // INT rename busy table and the pre-stall dispatch mask, through real ports.
+      val iu = int_iss_unit.asInstanceOf[IssueUnitIntFIFOrder]
+      iu.fiforder_int_busy   := rename_stage.io.debug.busytable
+      iu.fiforder_dis_valids := dis_valids.asUInt
+    }
     val fiforder_flush = rob.io.flush.valid || RegNext(rob.io.flush.valid, false.B)
     val fpTable = if (fifoOrder.enableFp && usingFPU) {
       Module(new FIFOrderProducerTable(numFpPhysRegs, numFpWakeupPorts))
@@ -729,7 +741,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
         if (intTable != null) Some(intTable.io.valids) else None,
         if (intTable != null) Some(intTable.io.is_load) else None,
         if (intTable != null) Some(intTable.io.in_fifo) else None,
-        fpregSz, ipregSz, fifoOrder.enableFp, fifoOrder.enableInt)
+        fpregSz, ipregSz, fifoOrder.enableFp, fifoOrder.enableInt,
+        (fpRdDepth, fpArdDepth, fpLdTailDepth),
+        (intRdDepth, intArdDepth, intLdTailDepth))
       dis_uops(w).fClass := fclass
       // A spill enters the conventional window, so younger uops in this group
       // must not treat it as FIFO-resident.

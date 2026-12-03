@@ -97,9 +97,13 @@ class FIFOrderProducerTable(
  * LDTail: a busy source is a load, and none is an unknown or out-of-order producer.
  * Anything else, including a producer-table miss, stays in the conventional queue.
  *
- * inFifo is recorded only for a uop that will actually enter the FP FIFOs.
- * The integer issue unit still accepts every integer uop, so an integer writer
- * is not advertised as FIFO-resident.
+ * inFifo is recorded only for a uop that will actually enter a FIFO: its
+ * unit is enabled, its class is not OOO, and that class's FIFO has depth > 0
+ * (a depth-0 class is steered into the conventional window by the issue unit).
+ * The caller additionally clears it for an FP uop that spills to the window.
+ *
+ * Integer SFB-shadow (predicated) uops stay OOO. The FIFOs do not track the
+ * predicate operand (ppred), so only the conventional window may hold them.
  */
 object FIFOrderClassify
 {
@@ -122,7 +126,10 @@ object FIFOrderClassify
     fpregSz: Int,
     ipregSz: Int,
     enableFp: Boolean,
-    enableInt: Boolean
+    enableInt: Boolean,
+    // FIFO depths per class: (R@D, AR@D, LDTail). 0 means that FIFO does not exist.
+    fpDepths: (Int, Int, Int) = (1, 1, 1),
+    intDepths: (Int, Int, Int) = (1, 1, 1)
   ): (UInt, Bool) = {
 
     def stored(valids: Option[Vec[Bool]], loads: Option[Vec[Bool]], fifos: Option[Vec[Bool]],
@@ -183,7 +190,11 @@ object FIFOrderClassify
     } else {
       false.B
     }
-    val steerInt = if (enableInt) (u.iq_type & IQT_INT) =/= 0.U else false.B
+    val steerInt = if (enableInt) {
+      (u.iq_type & IQT_INT) =/= 0.U && !u.is_sfb_shadow
+    } else {
+      false.B
+    }
     val steer = steerFp || steerInt
 
     // Conventional queue wins over a load, and a load wins over a FIFO producer.
@@ -191,7 +202,11 @@ object FIFOrderClassify
                    Mux(anyOther, FIFOClass.OOO,
                    Mux(anyLoad,  FIFOClass.LD_TAIL, FIFOClass.AR_AT_D)))
     val fclass = Mux(steer, computed, FIFOClass.OOO)
-    val recordInFifo = steerFp && fclass =/= FIFOClass.OOO
+    def hasFifo(d: (Int, Int, Int)): Bool =
+      Mux(fclass === FIFOClass.R_AT_D,  (d._1 > 0).B,
+      Mux(fclass === FIFOClass.AR_AT_D, (d._2 > 0).B,
+      Mux(fclass === FIFOClass.LD_TAIL, (d._3 > 0).B, false.B)))
+    val recordInFifo = (steerFp && hasFifo(fpDepths)) || (steerInt && hasFifo(intDepths))
     (fclass, recordInFifo)
   }
 }

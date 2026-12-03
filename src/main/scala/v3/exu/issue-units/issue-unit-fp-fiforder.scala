@@ -38,9 +38,9 @@ class IssueUnitFpFIFOrder(
 
   // Paper window is fifoIssueWidth (3). Clamped to the baseline FP issue width.
   val nIss = fpFifoIssueWidth
-  val rdFifo     = Module(new FIFOrderFifoQueue(fpRdDepth, maxPregSz,     numWakeupPorts, dispatchWidth, nIss))
-  val ardFifo    = Module(new FIFOrderFifoQueue(fpArdDepth, maxPregSz,    numWakeupPorts, dispatchWidth, nIss))
-  val ldTailFifo = Module(new FIFOrderFifoQueue(fpLdTailDepth, maxPregSz, numWakeupPorts, dispatchWidth, nIss))
+  val rdFifo     = Module(new FIFOrderFifoQueue(fpRdDepth, maxPregSz,     numWakeupPorts, dispatchWidth, nIss, isFp = true))
+  val ardFifo    = Module(new FIFOrderFifoQueue(fpArdDepth, maxPregSz,    numWakeupPorts, dispatchWidth, nIss, isFp = true))
+  val ldTailFifo = Module(new FIFOrderFifoQueue(fpLdTailDepth, maxPregSz, numWakeupPorts, dispatchWidth, nIss, isFp = true))
   val oooWindow  = Module(new IssueUnitCollapsing(fpConvIssueParam.get, numWakeupPorts))
 
   val fifos = Seq(rdFifo, ardFifo, ldTailFifo)
@@ -48,7 +48,7 @@ class IssueUnitFpFIFOrder(
   // Broadcast common control/wakeup signals
   for (f <- fifos) {
     f.io.wakeup_ports   := io.wakeup_ports
-    f.io.fp_busy        := fiforder_fp_busy
+    f.io.busy           := fiforder_fp_busy
     f.io.brupdate       := io.brupdate
     f.io.flush_pipeline := io.flush_pipeline
   }

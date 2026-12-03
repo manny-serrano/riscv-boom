@@ -76,3 +76,57 @@ Printed mm cycles are the last kernel iteration. Counters cover the whole run. T
 Final line: `OOO=75266 RD=16740 AR=6793 LD=40486 stalls RD=45 AR=48 LD=257 max RD=4 AR=4 LD=10 convFull=42017 splitGroups=4 splitUops=5 fallback=2419 fallbackUops=4670`.
 
 rv64uf (11) and rv64ud (12) all passed. Median is unchanged at 5492 cycles / 4658 instructions and has no FP issue traffic, so the fallback path did not move it.
+
+# FIFOrder INT results
+
+MegaBoom v3, INT issue width 4, baseline INT issue queue 40 entries. `IssueUnitIntFIFOrder` splits it into R@D 6 / AR@D 6 / LDTail 6 FIFOs and a 22-entry conventional window (`FIFOrderIntMegaBoomV3Config`). Each FIFO issues an in-order ready prefix of up to `intFifoIssueWidth` = 3 entries; port priority is R@D, AR@D, LDTail, then the window, and the total stays at 4 ports. Dispatch uses the same per-slot prefix rule as FP: a slot is ready when its own queue has room after earlier same-queue INT uops in the group.
+
+The INT unit shares `FIFOrderFifoQueue` with FP (`isFp = false`: RT_FIX sources, INT rename busy table, no third source). The FIFOs take no `spec_ld_wakeup`, so a FIFO uop is never poisoned and `ld_miss` does not apply to it; a load consumer in a FIFO issues one cycle later than from the window. Poison bits are cleared on enqueue. SFB-shadow uops classify OOO because the FIFOs do not track `ppred`. `inFifo` is recorded for INT uops that enqueue into a nonzero-depth FIFO. There is no INT fallback.
+
+## Correctness
+
+Each config ran 93 binaries: rv64ui/uf/ud `-p` and every program in `riscv-tests/benchmarks`. Baseline, INT-only, and combined (`FIFOrderComboMegaBoomV3Config`) each pass 88 and fail the same 5: `rv64ui-p-ma_data` and the four `vec-*` programs (tohost 1337, no vector unit). No hangs or assertion failures. After the queue was generalized, `FIFOrderFp6x4x10x12` still passes rv64uf (11) and rv64ud (12), and `mm.riscv` is still 24428 instructions / 9992 cycles, so FP behavior did not change.
+
+## Benchmark comparison
+
+Cycles / IPC (instret/cycles); `mt-*` print CPI to one decimal, so only cycles are given. Change is relative to baseline. The fresh baseline matches the baseline column of the FP comparison above on every benchmark that prints cycles. Instruction counts are identical across configs.
+
+| Benchmark | Baseline | INT-only | Change | Combined | Change |
+|---|---|---|---:|---|---:|
+| dhrystone | 72903 / 2.922 | 101935 / 2.090 | +39.8% | 101935 / 2.090 | +39.8% |
+| median | 5492 / 0.848 | 5452 / 0.854 | -0.7% | 5452 / 0.854 | -0.7% |
+| memcpy | 9125 / 0.605 | 9125 / 0.605 | 0% | 9125 / 0.605 | 0% |
+| mm | 8304 / 2.942 | 8319 / 2.936 | +0.2% | 13070 / 1.869 | +57.4% |
+| mt-matmul | 7362 | 12383 | +68.2% | 12383 | +68.2% |
+| mt-memcpy | 24335 | 24259 | -0.3% | 24259 | -0.3% |
+| mt-vvadd | 5565, then 2805 | 5522, then 2797 | -0.8%, then -0.3% | 5551, then 3941 | -0.3%, then +40.5% |
+| multiply | 7005 / 3.828 | 10306 / 2.602 | +47.1% | 10306 / 2.602 | +47.1% |
+| pmp | no mcycle print | no mcycle print | — | no mcycle print | — |
+| qsort | 196532 / 0.625 | 207802 / 0.591 | +5.7% | 207802 / 0.591 | +5.7% |
+| rsort | 47478 / 3.605 | 82898 / 2.065 | +74.6% | 82898 / 2.065 | +74.6% |
+| spmv | 17323 / 1.934 | 23905 / 1.402 | +38.0% | 23828 / 1.406 | +37.6% |
+| towers | 2085 / 1.597 | 2041 / 1.632 | -2.1% | 2041 / 1.632 | -2.1% |
+| vvadd | 706 / 3.422 | 723 / 3.342 | +2.4% | 723 / 3.342 | +2.4% |
+
+Combined uses `WithFIFOrder(enableInt = true, enableFp = true)`, so its FP side is the default 4/4/4/20 with no fallback, not 6/4/10/12. Its FP results (`mm`, second `mt-vvadd` phase) are not comparable to the FP tables above. On the integer programs it matches INT-only cycle for cycle; `spmv` differs slightly because it also uses the FP FIFOs.
+
+## INT FIFO counts
+
+Final whole-run INT counts from the INT-only runs. Stalls are stalled dispatch slots. `issFifo` / `issConv` are issue slots fed by the FIFOs / by the window.
+
+| Benchmark | OOO | RD | AR | LD | Stalls RD/AR/LD | Max RD/AR/LD | issFifo / issConv |
+|---|---:|---:|---:|---:|---|---|---|
+| dhrystone | 0 | 61819 | 58948 | 42967 | 48 / 32289 / 14568 | 5 / 6 / 6 | 163103 / 0 |
+| multiply | 0 | 27264 | 26466 | 911 | 46 / 11072 / 231 | 5 / 6 / 6 | 54504 / 0 |
+| qsort | 0 | 95324 | 93185 | 89791 | 47 / 5376 / 21954 | 5 / 6 / 6 | 249783 / 0 |
+| rsort | 0 | 37922 | 123459 | 77943 | 47 / 76449 / 30175 | 5 / 6 / 6 | 239084 / 0 |
+| spmv | 506 | 17422 | 27437 | 16358 | 49 / 21002 / 9386 | 5 / 6 / 6 | 53584 / 504 |
+| mt-matmul | 0 | 4410 | 11523 | 12897 | 61 / 8084 / 11415 | 5 / 6 / 6 | 28630 / 0 |
+| mm | 563 | 25349 | 11509 | 17760 | 133 / 9828 / 23131 | 6 / 6 / 6 | 54256 / 562 |
+| towers | 0 | 1660 | 1007 | 2170 | 52 / 991 / 1554 | 5 / 6 / 6 | 4414 / 0 |
+
+The 22-entry window is almost unused: OOO is 0 except where an FP uop produces an integer source (`mm`, `spmv`, `mt-vvadd`), and `convFull` is 0 everywhere. Every INT producer is either FIFO-resident or a load, so nearly every busy consumer classifies AR@D or LDTail. Those 6-entry FIFOs reach their maximum in every benchmark, and the AR@D/LDTail stalls track the slowdowns (rsort, dhrystone, spmv, multiply, mt-matmul). The INT unit therefore behaves like an 18-entry scheduler of in-order FIFOs rather than a 40-entry window. The ~48 R@D stalls are the same boot sequence in every run.
+
+## Running notes
+
+FIFOrder counts and the FIFO-nonempty lines are Chisel `printf`, which Chipyard prints only with `+verbose`. Filter the output (for example `grep -E 'FIFOrder|mcycle|minstret|cycles'`) because `+verbose` also prints the commit trace. Most simulated cycles are program load, not the benchmark: `towers` is 2041 of 476606 simulated cycles. `mt-memcpy` (about 96 KB of data and bss) needs about 5.6M simulated cycles and `pmp` about 4.8M, which is over an hour of wall time with several simulators sharing the machine; a 1-hour timeout cuts `mt-memcpy` off during the load.

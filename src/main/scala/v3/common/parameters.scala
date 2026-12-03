@@ -38,6 +38,9 @@ case class FIFOrderParams(
   // How many entries from the head of one FIFO may issue in one cycle, in order.
   // DATE'19 Sec. IV examines 3. The FP unit clamps this to the baseline FP issue width.
   fifoIssueWidth: Int = 3,
+  // Same cap for the integer FIFOs, kept separate so INT and FP can be swept
+  // independently. Clamped to the baseline integer issue width.
+  intFifoIssueWidth: Int = 3,
   // When a uop's own FP FIFO is full and the conventional window has room, enqueue
   // it there instead of stalling dispatch. Off by default: this is outside DATE'19.
   fpFallbackToConv: Boolean = false
@@ -278,6 +281,8 @@ trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
   val fpFifoIssueWidth = math.min(
     fifoOrder.fifoIssueWidth,
     math.max(fpIssueParam.map(_.issueWidth).getOrElse(1), 1))
+  // Per-FIFO issue cap for the integer unit: min(intFifoIssueWidth, INT issue width). MegaBoom: min(3, 4) = 3.
+  val intFifoIssueWidth = math.min(fifoOrder.intFifoIssueWidth, intIssueParam.issueWidth)
 
   // Baseline entry count is whatever the config already put in IssueParams (MegaBoom: INT 40, FP 32).
   val intBaselineEntries = intIssueParam.numEntries
@@ -295,6 +300,8 @@ trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
     "FIFOrder floating-point FIFO depths must be >= 0")
   require(fifoOrder.fifoIssueWidth >= 1 && fifoOrder.fifoIssueWidth <= 3,
     s"FIFOrder per-FIFO issue width must be 1, 2, or 3 (got ${fifoOrder.fifoIssueWidth})")
+  require(fifoOrder.intFifoIssueWidth >= 1 && fifoOrder.intFifoIssueWidth <= 3,
+    s"FIFOrder integer per-FIFO issue width must be 1, 2, or 3 (got ${fifoOrder.intFifoIssueWidth})")
   // Total number of entries stays equal to the baseline queue: conventional + three FIFOs.
   require(intOooEntries + intRdDepth + intArdDepth + intLdTailDepth == intBaselineEntries,
     "FIFOrder integer entries must sum to the baseline issue queue")

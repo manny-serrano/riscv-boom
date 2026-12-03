@@ -13,13 +13,15 @@ class FIFOrderFifoIO(
   val pregSz: Int,
   val numWakeupPorts: Int,
   val dispatchWidth: Int,
-  val issueWidth: Int)
+  val issueWidth: Int,
+  val numBusyPregs: Int)
   (implicit p: Parameters) extends BoomBundle
 {
   val enq_uops       = Input(Vec(dispatchWidth, Valid(new MicroOp())))
   val wakeup_ports   = Input(Vec(numWakeupPorts, Valid(new IqWakeup(pregSz))))
-  // FP rename busy table. Bit set means that physical register has not written back.
-  val fp_busy        = Input(UInt(numFpPhysRegs.W))
+  // Rename busy table of this queue's register file (FP or INT). Bit set means
+  // that physical register has not written back.
+  val busy           = Input(UInt(numBusyPregs.W))
   val brupdate       = Input(new BrUpdateInfo())
   val flush_pipeline = Input(Bool())
 
@@ -42,19 +44,30 @@ class FIFOrderFifoIO(
  * Collapsing FIFO queue for FIFOrder scheduling.
  * Enforces strict head-of-line (index 0) issue while compacting mid-queue
  * branch-squashed entries so dead bubbles never block the head.
- * Supports 3-source FP operands (prs1, prs2, prs3 gated by frs3_en).
+ * isFp selects the register file the queue waits on:
+ *   true  - FP sources (RT_FLT), FP busy table, prs3 gated by frs3_en.
+ *   false - INT sources (RT_FIX), INT busy table, no third source.
+ * Sources of the other type are treated as ready, as before.
  */
 class FIFOrderFifoQueue(
   val depth: Int,
   val pregSz: Int,
   val numWakeupPorts: Int,
   val dispatchWidth: Int,
-  val issueWidth: Int)
+  val issueWidth: Int,
+  val isFp: Boolean)
   (implicit p: Parameters)
   extends BoomModule
 {
   require(issueWidth >= 1)
-  val io = IO(new FIFOrderFifoIO(depth, pregSz, numWakeupPorts, dispatchWidth, issueWidth))
+  val numBusyPregs = if (isFp) numFpPhysRegs else numIntPhysRegs
+  val busyPregSz   = if (isFp) fpregSz else ipregSz
+  // Register type this queue waits on.
+  val srcRtype     = if (isFp) RT_FLT else RT_FIX
+  val io = IO(new FIFOrderFifoIO(depth, pregSz, numWakeupPorts, dispatchWidth, issueWidth, numBusyPregs))
+
+  // A third source exists only for FP fused multiply-add.
+  def usesRs3(u: MicroOp): Bool = if (isFp) u.frs3_en else false.B
 
   if (depth == 0) {
     io.iss_valid.foreach(_ := false.B)
@@ -118,9 +131,9 @@ class FIFOrderFifoQueue(
       val enq_u  = io.enq_uops(w).bits
       enq_valid(w) := io.enq_uops(w).valid && !killed && !io.flush_pipeline
       // core.scala already masks prs3_busy with frs3_en.
-      val p1 = !enq_u.prs1_busy || enq_u.lrs1_rtype =/= RT_FLT
-      val p2 = !enq_u.prs2_busy || enq_u.lrs2_rtype =/= RT_FLT
-      val p3 = !enq_u.prs3_busy || !enq_u.frs3_en
+      val p1 = !enq_u.prs1_busy || enq_u.lrs1_rtype =/= srcRtype
+      val p2 = !enq_u.prs2_busy || enq_u.lrs2_rtype =/= srcRtype
+      val p3 = !enq_u.prs3_busy || !usesRs3(enq_u)
       enq_p1(w)  := p1
       enq_p2(w)  := p2
       enq_p3(w)  := p3
@@ -138,6 +151,11 @@ class FIFOrderFifoQueue(
     val comb_p1    = VecInit(updated_p1 ++ enq_p1)
     val comb_p2    = VecInit(updated_p2 ++ enq_p2)
     val comb_p3    = VecInit(updated_p3 ++ enq_p3)
+
+    // The packer keeps only the first `depth` valid entries. More than that
+    // means dispatch enqueued past the advertised free count and a uop that is
+    // already in the ROB would be dropped.
+    assert(PopCount(comb_valid) <= depth.U, "FIFOrder FIFO overflow: enqueue exceeded free entries")
 
     // Count how many preceding slots are vacant so surviving + new uops pack toward index 0
     val vacants = comb_valid.map(!_)
@@ -193,7 +211,7 @@ class FIFOrderFifoQueue(
     }
 
     // Each entry that can issue next cycle checks the wakeup ports and, if it
-    // was already waiting in the FIFO, the FP rename busy table. A uop that
+    // was already waiting in the FIFO, this register file's rename busy table. A uop that
     // enters this window directly from dispatch does not read the busy table:
     // that register still shows the previous owner of the preg until this
     // cycle's allocation marks it busy. Issue uses the registered ready
@@ -207,12 +225,12 @@ class FIFOrderFifoQueue(
         val resident = packed_resident(i)
         val u = next_uops(i)
         def scoreboardReady(prs: UInt): Bool =
-          resident && !io.fp_busy(prs(fpregSz - 1, 0))
+          resident && !io.busy(prs(busyPregSz - 1, 0))
         def srcReady(captured: Bool, prs: UInt, used: Bool): Bool =
           Mux(used, captured || woken(prs) || scoreboardReady(prs), true.B)
-        val p1 = srcReady(packed_p1(i), u.prs1, u.lrs1_rtype === RT_FLT)
-        val p2 = srcReady(packed_p2(i), u.prs2, u.lrs2_rtype === RT_FLT)
-        val p3 = srcReady(packed_p3(i), u.prs3, u.frs3_en)
+        val p1 = srcReady(packed_p1(i), u.prs1, u.lrs1_rtype === srcRtype)
+        val p2 = srcReady(packed_p2(i), u.prs2, u.lrs2_rtype === srcRtype)
+        val p3 = srcReady(packed_p3(i), u.prs3, usesRs3(u))
         next_p1s(i) := p1
         next_p2s(i) := p2
         next_p3s(i) := p3
@@ -243,7 +261,7 @@ class FIFOrderFifoQueue(
     for (i <- 0 until issueWidth) {
       if (i < depth) {
         io.iss_valid(i) := valids(i) && !io.flush_pipeline
-        io.iss_ready(i) := valids(i) && p1s(i) && p2s(i) && (p3s(i) || !uops(i).frs3_en) && !io.flush_pipeline
+        io.iss_ready(i) := valids(i) && p1s(i) && p2s(i) && (p3s(i) || !usesRs3(uops(i))) && !io.flush_pipeline
         io.iss_uop(i)   := uops(i)
       } else {
         io.iss_valid(i) := false.B
