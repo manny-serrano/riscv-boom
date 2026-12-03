@@ -43,7 +43,10 @@ case class FIFOrderParams(
   intFifoIssueWidth: Int = 3,
   // When a uop's own FP FIFO is full and the conventional window has room, enqueue
   // it there instead of stalling dispatch. Off by default: this is outside DATE'19.
-  fpFallbackToConv: Boolean = false
+  fpFallbackToConv: Boolean = false,
+  // Same policy for the integer unit: a uop whose INT FIFO is full enqueues in
+  // the INT conventional window when it has room. Off by default.
+  intFallbackToConv: Boolean = false
 )
 
 /**

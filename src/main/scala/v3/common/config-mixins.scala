@@ -591,7 +591,8 @@ class WithIntFIFOrder(
   rdDepth: Int = 6,
   ardDepth: Int = 6,
   ldTailDepth: Int = 6,
-  fifoIssueWidth: Int = 3) extends Config((site, here, up) => {
+  fifoIssueWidth: Int = 3,
+  fallback: Boolean = false) extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(
       core = tp.tileParams.core.copy(
@@ -600,7 +601,8 @@ class WithIntFIFOrder(
           intRdDepth = rdDepth,
           intArdDepth = ardDepth,
           intLdTailDepth = ldTailDepth,
-          intFifoIssueWidth = fifoIssueWidth
+          intFifoIssueWidth = fifoIssueWidth,
+          intFallbackToConv = fallback
         )
       )
     ))

@@ -746,9 +746,12 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
         (intRdDepth, intArdDepth, intLdTailDepth))
       dis_uops(w).fClass := fclass
       // A spill enters the conventional window, so younger uops in this group
-      // must not treat it as FIFO-resident.
-      val spilled = if (fifoOrder.enableFp) fp_pipeline.fiforder_fell_back.get(w) else false.B
-      fiforder_in_fifo(w) := inFifo && !spilled
+      // must not treat it as FIFO-resident. FP and INT spills are disjoint.
+      val spilledFp  = if (fifoOrder.enableFp) fp_pipeline.fiforder_fell_back.get(w) else false.B
+      val spilledInt = if (fifoOrder.enableInt) {
+        int_iss_unit.asInstanceOf[IssueUnitIntFIFOrder].fiforder_fell_back(w)
+      } else false.B
+      fiforder_in_fifo(w) := inFifo && !spilledFp && !spilledInt
     }
 
     for (w <- 0 until coreWidth) {

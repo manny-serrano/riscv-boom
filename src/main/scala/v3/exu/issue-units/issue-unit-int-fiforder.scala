@@ -28,6 +28,11 @@ import boom.v3.exu.FUConstants._
  *    bit would squash a uop the FIFO has already dequeued.
  *  - SFB-shadow uops wait on a predicate the FIFOs do not track. The classifier
  *    keeps them OOO, so only the conventional window sees pred_wakeup_port.
+ *
+ * Fallback (intFallbackToConv, off by default, mirrors fpFallbackToConv): a uop
+ * whose own FIFO is full enqueues in the conventional window when it has room,
+ * instead of stalling dispatch. fiforder_fell_back tells the core, which records
+ * the spilled uop as not FIFO-resident so its consumers classify OOO.
  */
 class IssueUnitIntFIFOrder(
   params: IssueParams,
@@ -44,6 +49,8 @@ class IssueUnitIntFIFOrder(
   // Real ports, not BoringUtils. INT rename busy table and the pre-stall dispatch mask.
   val fiforder_int_busy   = IO(Input(UInt(numIntPhysRegs.W)))
   val fiforder_dis_valids = IO(Input(UInt(dispatchWidth.W)))
+  // Uops steered into the conventional window because their FIFO was full.
+  val fiforder_fell_back  = IO(Output(Vec(dispatchWidth, Bool())))
 
   // min(intFifoIssueWidth, INT issue width). MegaBoom: 3.
   val nIss = intFifoIssueWidth
@@ -102,6 +109,7 @@ class IssueUnitIntFIFOrder(
   def intUop(u: MicroOp): Bool = (u.iq_type & IQT_INT) =/= 0.U
 
   val ownHasRoom = Wire(Vec(dispatchWidth, Bool()))
+  val fellBack   = Wire(Vec(dispatchWidth, Bool()))
 
   for (w <- 0 until dispatchWidth) {
     val u = io.dis_uops(w)
@@ -114,12 +122,23 @@ class IssueUnitIntFIFOrder(
         disValids(i) && intUop(q) && pred(q)
       })
 
+    // Window room counts earlier OOO uops and earlier spills: a spill ahead of
+    // this uop takes one of the window's advertised free entries too.
+    val earlierConv = if (w == 0) 0.U else PopCount((0 until w).map { i =>
+      val q = io.dis_uops(i).bits
+      disValids(i) && intUop(q) && (isOoo(q) || fellBack(i))
+    })
+    val convRoom = nthReady(ooReady, earlierConv)
+    val fifoClass = !isOoo(u.bits)
     val own = Mux(isRd(u.bits),  nthReady(rdReady, earlier(isRd)),
               Mux(isArd(u.bits), nthReady(arReady, earlier(isArd)),
               Mux(isLd(u.bits),  nthReady(ldReady, earlier(isLd)),
-                                 nthReady(ooReady, earlier(isOoo)))))
+                                 convRoom)))
+    val spill = fifoOrder.intFallbackToConv.B && intSlot && fifoClass && !own && convRoom
+    fellBack(w)   := spill
     ownHasRoom(w) := own
-    io.dis_uops(w).ready := !intSlot || own
+    // A spill is ready: it takes a window entry instead of its FIFO entry.
+    io.dis_uops(w).ready := !intSlot || own || spill
 
     // The FIFO copy gets the fixups IssueUnit applies to INT dispatch uops.
     val fifoUop = WireInit(u.bits)
@@ -130,22 +149,23 @@ class IssueUnitIntFIFOrder(
 
     // u.valid is the dispatcher's fire for this queue, so these are exactly
     // the uops that enqueue this cycle.
-    rdFifo.io.enq_uops(w).valid     := u.valid && isRd(u.bits)
+    rdFifo.io.enq_uops(w).valid     := u.valid && isRd(u.bits) && !spill
     rdFifo.io.enq_uops(w).bits      := fifoUop
-    ardFifo.io.enq_uops(w).valid    := u.valid && isArd(u.bits)
+    ardFifo.io.enq_uops(w).valid    := u.valid && isArd(u.bits) && !spill
     ardFifo.io.enq_uops(w).bits     := fifoUop
-    ldTailFifo.io.enq_uops(w).valid := u.valid && isLd(u.bits)
+    ldTailFifo.io.enq_uops(w).valid := u.valid && isLd(u.bits) && !spill
     ldTailFifo.io.enq_uops(w).bits  := fifoUop
-    oooWindow.io.dis_uops(w).valid  := u.valid && isOoo(u.bits)
+    oooWindow.io.dis_uops(w).valid  := u.valid && (isOoo(u.bits) || spill)
     oooWindow.io.dis_uops(w).bits   := u.bits
 
-    val toFifo = u.valid && !isOoo(u.bits)
-    assert(!(u.valid && !own), "FIFOrder INT: uop dispatched into a queue that advertised no room")
+    val toFifo = u.valid && fifoClass && !spill
+    assert(!(u.valid && !own && !spill), "FIFOrder INT: uop dispatched into a queue that advertised no room")
     assert(!(toFifo && (u.bits.uopc === uopSTA || u.bits.uopc === uopAMO_AG)),
       "FIFOrder INT: two-state address-generation uop steered into a FIFO")
     assert(!(toFifo && (u.bits.is_sfb_shadow || u.bits.ppred_busy)),
       "FIFOrder INT: predicated uop steered into a FIFO")
   }
+  fiforder_fell_back := fellBack
 
   //-------------------------------------------------------------
   // 2. INT issue port arbitration
@@ -219,6 +239,9 @@ class IssueUnitIntFIFOrder(
   // Ports used per cycle, split by source, to see who feeds the ALUs.
   val issFifo = RegInit(0.U(32.W))
   val issConv = RegInit(0.U(32.W))
+  // Uops that actually enqueued in the window because their FIFO was full.
+  val fallbackUops = RegInit(0.U(32.W))
+  fallbackUops := fallbackUops + PopCount((0 until dispatchWidth).map(w => io.dis_uops(w).valid && fellBack(w)))
 
   cntRd  := cntRd  + rdFifo.io.enq_count
   cntAr  := cntAr  + ardFifo.io.enq_count
@@ -269,6 +292,6 @@ class IssueUnitIntFIFOrder(
   val doPrint = (cycle === 4095.U && dispatched =/= 0.U) || (idle === 64.U && dispatched =/= lastPrint)
   when (doPrint) {
     lastPrint := dispatched
-    printf(p"FIFOrder INT counts OOO=$cntOoo RD=$cntRd AR=$cntAr LD=$cntLd stalls RD=$stallRd AR=$stallAr LD=$stallLd max RD=$maxRd AR=$maxAr LD=$maxLd convFull=$convFull issFifo=$issFifo issConv=$issConv\n")
+    printf(p"FIFOrder INT counts OOO=$cntOoo RD=$cntRd AR=$cntAr LD=$cntLd stalls RD=$stallRd AR=$stallAr LD=$stallLd max RD=$maxRd AR=$maxAr LD=$maxLd convFull=$convFull issFifo=$issFifo issConv=$issConv fallbackUops=$fallbackUops\n")
   }
 }
