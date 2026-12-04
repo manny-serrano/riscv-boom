@@ -130,3 +130,66 @@ The 22-entry window is almost unused: OOO is 0 except where an FP uop produces a
 ## Running notes
 
 FIFOrder counts and the FIFO-nonempty lines are Chisel `printf`, which Chipyard prints only with `+verbose`. Filter the output (for example `grep -E 'FIFOrder|mcycle|minstret|cycles'`) because `+verbose` also prints the commit trace. Most simulated cycles are program load, not the benchmark: `towers` is 2041 of 476606 simulated cycles. `mt-memcpy` (about 96 KB of data and bss) needs about 5.6M simulated cycles and `pmp` about 4.8M, which is over an hour of wall time with several simulators sharing the machine; a 1-hour timeout cuts `mt-memcpy` off during the load.
+
+# FIFOrder INT fallback and combined results
+
+INT fallback mirrors FP fallback (`WithIntFIFOrder(fallback = true)`, `intFallbackToConv`, off by default). When an INT uop's own FIFO (R@D, AR@D or LDTail) has no room for it after earlier same-FIFO uops in the dispatch group, and the conventional window has room after earlier window-bound uops, the uop dispatches into the window instead of stalling. A spilled uop is not recorded as FIFO-resident, so its consumers classify as if its producer were in the window. `fallbackUops` counts spilled uops. Depths stay 6/6/6 with a 22-entry window.
+
+Configs (chipyard `BoomConfigs.scala`):
+
+- `FIFOrderIntFallbackMegaBoomV3Config`: INT-only 6/6/6/22 with INT fallback.
+- `FIFOrderComboFpFallback6x4x10x12`: INT 6/6/6/22 without fallback, plus FP 6/4/10/12 with FP fallback.
+- `FIFOrderComboFallback6x4x10x12`: INT 6/6/6/22 and FP 6/4/10/12, both with fallback.
+
+## Correctness
+
+INT-only with fallback and combined with both fallbacks each ran the same 93 binaries and pass 88, failing the same 5 as baseline (`rv64ui-p-ma_data` and the four `vec-*` programs). `FIFOrderComboFpFallback6x4x10x12` ran only `mm`, `spmv` and `mt-vvadd`; all three pass.
+
+## Benchmark comparison
+
+Cycles / IPC (instret/cycles), change relative to baseline. Baseline and INT-only (no fallback) are the columns from the INT table above.
+
+| Benchmark | Baseline | INT-only, no fallback | INT-only, fallback | Change | Combined, both fallbacks | Change |
+|---|---|---:|---|---:|---|---:|
+| dhrystone | 72903 / 2.922 | +39.8% | 91381 / 2.331 | +25.3% | 91381 / 2.331 | +25.3% |
+| median | 5492 / 0.848 | -0.7% | 5514 / 0.845 | +0.4% | 5514 / 0.845 | +0.4% |
+| memcpy | 9125 / 0.605 | 0% | 9154 / 0.603 | +0.3% | 9154 / 0.603 | +0.3% |
+| mm | 8304 / 2.942 | +0.2% | 8314 / 2.938 | +0.1% | 8884 / 2.750 | +7.0% |
+| mt-matmul | 7362 | +68.2% | 7787 | +5.8% | 7787 | +5.8% |
+| mt-memcpy | 24335 | -0.3% | 24416 | +0.3% | 24416 | +0.3% |
+| mt-vvadd | 5565, then 2805 | -0.8%, then -0.3% | 5530, then 2920 | -0.6%, then +4.1% | 5349, then 2906 | -3.9%, then +3.6% |
+| multiply | 7005 / 3.828 | +47.1% | 7009 / 3.826 | +0.1% | 7009 / 3.826 | +0.1% |
+| qsort | 196532 / 0.625 | +5.7% | 206131 / 0.596 | +4.9% | 206131 / 0.596 | +4.9% |
+| rsort | 47478 / 3.605 | +74.6% | 51100 / 3.349 | +7.6% | 51100 / 3.349 | +7.6% |
+| spmv | 17323 / 1.934 | +38.0% | 18740 / 1.788 | +8.2% | 18784 / 1.784 | +8.4% |
+| towers | 2085 / 1.597 | -2.1% | 2052 / 1.623 | -1.6% | 2052 / 1.623 | -1.6% |
+| vvadd | 706 / 3.422 | +2.4% | 720 / 3.356 | +2.0% | 720 / 3.356 | +2.0% |
+
+On integer-only programs the combined config matches INT-only with fallback cycle for cycle; only `mm`, `spmv` and `mt-vvadd` differ.
+
+Combined with FP fallback only (`FIFOrderComboFpFallback6x4x10x12`, INT without fallback):
+
+| Benchmark | Baseline | FP fallback only | Change | Both fallbacks | Change |
+|---|---|---|---:|---|---:|
+| mm | 8304 | 8876 | +6.9% | 8884 | +7.0% |
+| mt-vvadd | 5565, then 2805 | 5366, then 2877 | -3.6%, then +2.6% | 5349, then 2906 | -3.9%, then +3.6% |
+| spmv | 17323 | 23547 | +35.9% | 18784 | +8.4% |
+
+With FP fallback only, `mm` (8876) matches the FP-only fallback result above (8880), and the `spmv` slowdown comes from the INT FIFOs (INT AR@D stalls 23660). Adding INT fallback brings `spmv` to +8.4%.
+
+## INT FIFO counts with fallback
+
+Final whole-run INT counts from the INT-only fallback runs. Columns as in the INT counts table above; `fallbackUops` is uops spilled to the window.
+
+| Benchmark | OOO | RD | AR | LD | Stalls RD/AR/LD | convFull | issFifo / issConv | fallbackUops |
+|---|---:|---:|---:|---:|---|---:|---|---:|
+| dhrystone | 35955 | 66345 | 32032 | 35479 | 1 / 7 / 49 | 135 | 133090 / 41904 | 20754 |
+| multiply | 49203 | 2079 | 1650 | 609 | 1 / 1 / 0 | 85 | 4319 / 49135 | 836 |
+| qsort | 15186 | 89870 | 97475 | 79909 | 1 / 31 / 876 | 205 | 238948 / 17196 | 12057 |
+| rsort | 139655 | 18128 | 44101 | 40520 | 1 / 1643 / 6213 | 5657 | 102401 / 143300 | 66746 |
+| spmv | 20529 | 13934 | 18542 | 11288 | 1 / 315 / 646 | 667 | 37586 / 16126 | 9675 |
+| mt-matmul | 11450 | 3611 | 5480 | 6676 | 1 / 5 / 13 | 34 | 15682 / 16556 | 6350 |
+| mm | 21186 | 24916 | 4994 | 7470 | 2 / 49 / 187 | 226 | 37128 / 33297 | 13455 |
+| towers | 1072 | 1657 | 869 | 1669 | 1 / 8 / 47 | 79 | 3821 / 1586 | 938 |
+
+FIFO-full stalls drop to near zero and the window now carries a large share of issue. OOO is much larger than `fallbackUops` (for example `multiply`: 836 spilled, 49203 OOO) because a spilled producer is not FIFO-resident, so its consumers then classify OOO and go to the window directly. `dhrystone` stays at +25% although its FIFOs barely stall and the window is rarely full (`convFull` 135). The remaining loss is likely in-order head blocking: a ready uop cannot issue while an older, not-ready uop is at the head of its FIFO.
